@@ -1,0 +1,188 @@
+VI-BR-PORT selective port
+========================
+Source ref: edsuuu VI-BR-PORT vibr/main da559920c, base 0a4356653.
+Destination: port-vibr, starting at 0a7893206 (base7900).
+All four new options default OFF. No game or GPU opt-in tests are run.
+
+1. Ray-only producers: ADAPT from edsuuu VI-BR-PORT ab4571df0,
+   1556de820, and only Skin/Activate from 24f8d2ed4 / f1e5e454f.
+   VICTORY_RAY_ONLY_SKIP=1, flippable with VICTORY_FLIP=ray_only_skip.
+   Classifies compute containers by CSComputeSkinning*, CSGenerateHairVB,
+   CS_ScreenProbes_ActivateRays*. Skin, hair and activation counts are logged
+   at the existing per-second meter. An indirect execution counts once;
+   its GPU argument/count buffers are intentionally never read by this skip.
+
+   Gate: VICTORY_BVH_BUILDER != 1 AND (VICTORY_BVH_MISS=1 OR the live
+   RT_HIT_FALLBACK scope is all with hits_shaded() false). This matches the
+   local translator's global BVH_MISS predicate and hit_fallback::misses.
+   RT_HIT_FALLBACK=1/reflect/on does not qualify: probes/shadows can still
+   hit. RT_RESOLVE=1 disables the fallback gate; BVH_MISS still qualifies.
+   Flipping RT_HIT_FALLBACK off restores producers unless BVH_MISS is on.
+
+   Direct dispatch returns before host_pipeline/bind. Indirect dispatch
+   returns before argument lookup, refresh, clamping and bind. Bind is where
+   root/table/bindless UAV resources declare writes and pending copy-backs;
+   skipped work cannot contribute those to a flight or impose their waits.
+   Existing writes from other dispatches on the list remain tracked.
+   No cached dispatch decision survives a flip. Picture skinning and all
+   traces (including BVH, voxel and fallback forms) remain outside this
+   classification. Resolve/shadow skip behavior is not changed.
+
+   Hash audit: no shader containers are present in this worktree, so their
+   entry points cannot be independently verified here. card_steps.rs calls
+   them skinning, but draw.rs::walls_census labels the same four hashes:
+     17af15c4015cb4b6 prop
+     55679a0547649d0b tree
+     89d08e561897d4e5 tree_imposter
+     fdd56d97a806bcca prop_nocull
+   None is added to a hash skip list. The name predicate is authoritative.
+   Therefore removal of waits attributed to these particular hashes is NOT
+   established by this port. Risk: title-specific name classification;
+   picture/performance validation remains unperformed by request.
+
+2. Pipeline stacks: ADAPT from edsuuu VI-BR-PORT 72903b29d.
+   VICTORY_PIPELINE_STACK_MB=64 requests 64 MiB on every pipeline worker,
+   including the screen-priority workers. Unset/zero/invalid/overflowing
+   values preserve today's Builder default (no stack_size call). Other
+   positive MiB sizes are accepted with checked arithmetic.
+   Startup-only: the RUNNING initializer creates workers once; existing
+   thread stacks cannot be resized. Explicitly rejected by VICTORY_FLIP.
+   Correctness: only the worker stack reservation changes; queues, priority,
+   shader translation and pipeline cache behavior remain the same.
+   Risk: more reserved address space and potential commit use per worker;
+   thread creation can fail for impractical sizes, as reported by the
+   existing worker-spawn failure path. NVIDIA's reported overflow is not
+   reproduced here because no game or pipeline warming is run.
+
+3. Change lists: COPY compact() from edsuuu VI-BR-PORT 87dc3075c;
+   ADAPT both overflow call sites and tests to this tree's opt-in policy.
+   VICTORY_CHANGE_COMPACT=1 is startup-only (cached policy/capacity),
+   explicitly rejected by VICTORY_FLIP. Both page-written and remapped
+   lists use 2^18 entries when on; both retain the old 2^15 cap and clear()
+   behavior when off. Existing dropped-range counters count only the off
+   path's actual clears, never ranges retained by compaction.
+   Correctness: join sorts and merges overlap/touching ranges. Covering
+   each pair by [first.start,last.end) includes both inputs; repeating
+   preserves coverage until at most half the cap remains. Compaction and
+   the new change's insertion hold the same mutex, so no concurrent change
+   can be lost. Normal pass consumption is unchanged.
+   Tests cover unsorted, touching, nested, duplicate, disjoint and repeated
+   overflow ranges, plus u64 endpoints and both capacities.
+   Risks: larger lists use more memory; sorting/allocation holds the list
+   lock; covering gaps may cause extra checks/uploads, never stale bytes
+   from a forgotten change on the enabled path.
+
+4. Decoration bake names: ADAPT from edsuuu VI-BR-PORT 10ac68f9d,
+   copying its two-prefix matcher and retaining the result in each Shader
+   (including translated test shaders and thread-limited twins).
+   VICTORY_BAKE_BY_NAME=1 is startup-only: cached to keep one classification
+   for upload budgets/named-slot scans throughout a run; VICTORY_FLIP
+   explicitly rejects it. Only pixel stages qualify by name.
+   PS_DecorationBlend_* and PS_BakeDecorations_* cover the source's stated
+   51 programs; no containers here allow independently enumerating all 51.
+   Names extend is_bake_draw, so every existing bake consumer uses them.
+   The four base pixel hashes, optional three extra pixel hashes, two
+   geometry hashes, shape heuristic, switches and upload budgets remain.
+   Correctness: known bake programs get their source textures through the
+   existing bake upload path. Off uses the same hash/shape decisions as
+   before. Tests include both prefixes, unrelated/near-miss names and
+   non-pixel stages; existing hash-detection tests are retained.
+   Risk: more draws can spend the existing bake budget or trigger an
+   explicitly enabled synchronous bake, increasing upload time. No picture
+   or performance claim is made without a game run.
+
+Excluded ports: RT_TRACE skip, SKIP_RT_SHADOW, new resolve skips, wave-wide
+last resort, CARD_COMPARE_JOIN, Proton/vkd3d, UPSCALER, RENDER_SCALE,
+NO_WATCHDOG and KEYS_FILE. Existing local switches are preserved.
+
+Verification environment
+------------------------
+Every cargo invocation, including commit hooks, used:
+  MSYS2_ARG_CONV_EXCL=* cmd /c start "" /low /b /wait <command>
+Cargo/rustc were observed at Windows Idle priority. CARGO_HOME was a copy
+of the existing registry cache under target/cargo-home, CARGO_TARGET_DIR
+was this worktree's target, and TEMP/TMP were target/vibr-proof/temp.
+Offline builds used the installed 1.98.1 toolchain directly. This keeps
+build caches and test files inside wt-vibr. Existing test cleanup is intact.
+
+This restriction conflicts with three existing tests that demand a temp
+directory outside any VIctory source tree. They failed with InsideRepo:
+  policy::tests::accepts_unrelated_directories (victory-core)
+  shader_cache::tests::translations_come_back_from_the_cache
+  shader_cache::tests::a_program_kept_out_of_the_deep_skips_form_has_a_key_of_its_own
+The policy was not weakened and no files were placed outside the worktree.
+
+Focused test tails
+------------------
+  cargo test --locked -p victory-gpu --features diagnostics --lib ray_only
+  test pipeline::ray_only_skip_requires_opt_in_builder_off_and_misses ... ok
+  test pipeline::ray_only_names_keep_picture_skinning_and_all_traces ... ok
+  test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 762 filtered out; finished in 0.00s
+
+  cargo test --locked -p victory-gpu --features diagnostics --lib pipeline_stack
+  test pipeline::make::tests::pipeline_stack_is_opt_in_and_checked ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 764 filtered out; finished in 0.00s
+
+The final GPU suite also passed these new tests:
+  descriptor::host::tests::a_full_change_list_keeps_every_change
+  pipeline::bake_programs_are_known_by_name_only_in_pixel_stages
+and all three above. The core registry/startup-rejection tests passed.
+
+Required full-suite tails
+-------------------------
+  cargo build --locked --profile diag -p victory --features diagnostics
+  warning: `victory-shader` (lib) generated 1 warning
+     Compiling victory-hle v0.1.0
+  warning: `victory-gpu` (lib) generated 5 warnings
+      Finished `diag` profile [optimized + debuginfo] target(s) in 3m 50s
+
+  cargo test --locked -p victory-gpu --features diagnostics --lib
+  failures:
+    descriptor::host::tests::views_off_their_elements_get_a_copy_of_their_bytes
+    pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws
+    shader_cache::tests::a_program_kept_out_of_the_deep_skips_form_has_a_key_of_its_own
+    shader_cache::tests::translations_come_back_from_the_cache
+    watch::port7_tests::a_fresh_number_sees_every_lower_note_and_nobody_deadlocks
+    watch::port7_tests::no_write_is_lost_with_port_7
+    watch::tests::other_memory_at_a_guarded_address_keeps_its_protection
+  test result: FAILED. 704 passed; 7 failed; 56 ignored; 0 measured; 0 filtered out; finished in 67.95s
+
+  cargo test --locked -p victory-core --lib
+  failures:
+    policy::tests::accepts_unrelated_directories
+  test result: FAILED. 34 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+Individual reruns of the same GPU test binary, each with --exact and
+--test-threads=1, also at low priority:
+  descriptor::host::tests::views_off_their_elements_get_a_copy_of_their_bytes
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 766 filtered out; finished in 1.23s
+  watch::tests::other_memory_at_a_guarded_address_keeps_its_protection
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 766 filtered out; finished in 0.03s
+  watch::port7_tests::no_write_is_lost_with_port_7
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 766 filtered out; finished in 1.72s
+  watch::port7_tests::a_fresh_number_sees_every_lower_note_and_nobody_deadlocks
+  the parts' holders deadlocked (or a check failed): Timeout
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 766 filtered out; finished in 60.02s
+  pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws
+  Error { code: HRESULT(0x80070057), message: "The parameter is incorrect." }
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 766 filtered out; finished in 1.23s
+
+The known depth-bounds failure persists. Three parallel failures cleared in
+isolation. The port-7 timeout also failed alone while the diag build ran.
+After the build finished, it passed via:
+  cargo test --locked -p victory-gpu --features diagnostics --lib watch::port7_tests::a_fresh_number_sees_every_lower_note_and_nobody_deadlocks -- --exact --test-threads=1
+      Finished `test` profile [unoptimized + debuginfo] target(s) in 0.22s
+  running 1 test
+  test watch::port7_tests::a_fresh_number_sees_every_lower_note_and_nobody_deadlocks ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 766 filtered out; finished in 14.93s
+
+Final assessment: diagnostic build passed, all five new GPU tests and the
+core switch tests passed, and all four parallel failures cleared alone.
+Remaining failures are the known depth-bounds test and the three explicit
+outside-repository temp-directory requirements described above. The full
+suites are therefore reported as failing, not as all green. The code audit
+and git diff --check found no whitespace errors or out-of-scope source edits.
+
+Logs are retained under target/vibr-proof (not committed). No game launch,
+victory run, VICTORY_GPU_TESTS=1, precompile/warm/shaders command, push,
+process kill or destructive filesystem command was performed.

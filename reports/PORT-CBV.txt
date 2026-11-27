@@ -1,0 +1,170 @@
+Part B: raw-byte constant-buffer port
+
+Source: from avatarmanz 3920dc26bf995d7ea8772c9d9b9a8176fa7bc2db,
+as present in am-gh/main 126acb35b509bdbe097d607f198d7a2736de5202.
+Studied the already-merged port 1 commits 86dc10972, 4b82f6c25 and 9c23e8dd4:
+the placement hook in Shadow lookup and HLE section/page arrangement. These
+are not needed for copied CBVs. No new HLE/page arrangement or changes to port
+1's default were introduced. Upstream's later indirect-ordering changes are
+separate from this CBV port and were not imported.
+
+Implementation
+- Ported upstream scalar and vector CB reads as raw bytes, root CBVs as SRVs,
+  descriptor raw-view creation, enable switch, cache-key participation and test.
+  Attribution is also in the adapted source. Local constant-slot marker guards
+  and other translator options remain in place. Unknown root kinds retain CBVs.
+- PORT_CBV alone uses the ordinary Shadow host/card copy, brings its range up to
+  date through the existing submission refresh path, and keeps the exact copy
+  referenced by the descriptor. It avoids per-table-CB scratch fills; it does
+  not eliminate ordinary buffer refreshes/copies needed by a discrete GPU.
+- Cached CB tables retain and refresh their original sources after title writes;
+  CB tables remain list-local. Root CB ranges remain at most 64 KiB. Root dynamic
+  slots/copies expire with their list's tables, and scratch fallbacks are remade
+  after intervening title writes. Off follows the original paths behind checks.
+- Upstream requires four million heap descriptors for global raw twins. Portable
+  heaps (including the NVIDIA-sized layout) cannot rely on them. With CBV ON,
+  these heaps expose raw SRVs in CB slots directly. Existing heap capacity is
+  preserved. Hosts with twins use the upstream twin layout. Scratch fallbacks
+  and null CB descriptors use the matching raw descriptor type too.
+- View ranges validate alignment and source bounds and clamp before narrowing
+  large sizes. Raw table CB views cover the console CB's bytes, up to 64 KiB.
+  This is narrower than upstream's 256-byte rounding of raw views.
+
+Switches and cache
+  VICTORY_DRAW_CENSUS=1       Part A, diagnostics only, default OFF, startup-only.
+  VICTORY_PORT_CBV=1          Raw CB translation/binding, default OFF, startup-only.
+  VICTORY_PORT_CBV_PLACE=1    Optional in-place CB fast path, default OFF,
+                             startup-only; requires PORT_CBV=1 and the existing
+                             VICTORY_PORT_CONSTANTS=1.
+  VICTORY_PORT_CONSTANTS     Existing behavior/default OFF unchanged.
+No new switch participates in VICTORY_AB; changing it requires a new process.
+The shader translation key adds an enabled-only tag specific to this adapted
+ABI (copied-known-roots-portable-v2). OFF preserves the old key exactly, and
+our ON translations cannot collide with the upstream ON ABI. Existing host
+settings continue to distinguish descriptor layouts. PLACE changes no shader
+translation and does not need another key.
+
+Metrics
+The existing per-second Meter prints:
+  renderer port 5 (VICTORY_PORT_CBV=1) per frame: CB fills avoided ...,
+  raw-byte CB reads bound ..., fallback count ...
+Also prints bytes not filled, in-place views and title raw CB views. These are
+CPU recording/binding events divided by presented frames, not GPU instruction
+counts. Avoided fills count fresh CB table views and root fills that would
+have needed 256-byte alignment. Cached table/root binds count raw bindings;
+unsupported table/root sources count fallbacks. Title heap raw view creations
+are reported separately. A repeated submission of an unchanged recording does
+not increment recording-time counters again.
+
+Risks and limits
+No game or benchmark was run, so neither the reported upstream -4.7 ms nor a
+frame-rate improvement is established here. Copied mode still pays the existing
+refresh/write-watch/card-copy costs; placement adds port 1's residency/ordering
+assumptions and is optional. With the existing VICTORY_ROOT_SRV_DIRECT option,
+raw root SRVs retain that option's unbounded descriptor semantics; normal bounded
+root-table bindings cover at most 64 KiB. Unsupported/unavailable sources use
+scratch-copy or null/drop behavior, visible in the counters. The raw descriptor
+ABI is intended only with its matching newly translated shaders.
+
+Validation
+Synthetic copied-table recording test runs in a child process with PORT_CBV=1,
+PORT_CONSTANTS=0, PORT_CBV_PLACE=0 and IN_PLACE=0. On this host it exercises the
+portable primary-slot path (raw twin offset 0), verifies zero CB fills / one
+refresh, then zero fills / two refreshes after a title-write step, and verifies
+that the cached table retained the same Shadow. No game commands are submitted.
+Translator tests cover scalar constant/computed offsets, twin and portable raw
+layouts, known root CBV -> SRV, and unknown-root fallback. All table layouts are
+DXIL-validated before trying GPU execution. The test environment lacks a usable
+SM 6.6 device configuration (a pre-existing SDK issue); the ported execution
+probe skips that GPU portion. CPU/descriptor recording assertions do run.
+Range tests cover 16/256-byte alignment, end bounds and >4-GiB arithmetic. The
+cache test proves OFF preservation and ON separation. Diagnostics-off compiles.
+Full proof tails and exact failure-name comparison follow below.
+
+All Cargo processes (including commit hooks) ran at Idle/low priority using
+MSYS2_ARG_CONV_EXCL=* and cmd start /low /b /wait. Target/logs stay under wt-cbv;
+normal system temp was retained. No game, victory run, GPU_TESTS=1, shader warm/
+precompile commands, pushes, process kills or destructive operations were run.
+
+Proof tails (logs retained in out/cbv-proof)
+
+cargo build --locked --profile diag -p victory --features diagnostics
+  b-verified-build.log
+    = note: use `let _ = ...` to ignore the expression or result
+
+warning: `victory-gpu` (lib) generated 5 warnings (run `cargo fix --lib -p victory-gpu` to apply 1 suggestion)
+    Finished `diag` profile [optimized + debuginfo] target(s) in 57.93s
+
+cargo test --locked -p victory-shader --lib
+  b-verified-shader.log
+    emit::waterfall_tests::lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx
+
+test result: FAILED. 342 passed; 36 failed; 6 ignored; 0 measured; 0 filtered out; finished in 6.59s
+
+error: test failed, to rerun pass `-p victory-shader --lib`
+EXIT_CODE=101
+
+cargo test --locked -p victory-gpu --features diagnostics --lib
+  b-portable-gpu.log
+
+
+failures:
+    pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws
+
+test result: FAILED. 678 passed; 1 failed; 44 ignored; 0 measured; 0 filtered out; finished in 38.87s
+
+error: test failed, to rerun pass `-p victory-gpu --lib`
+EXIT_CODE=101
+
+cargo test --locked -p victory-core --lib
+  b-core.log
+test policy::tests::rejects_other_clones_via_marker ... ok
+test policy::tests::accepts_unrelated_directories ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+cargo check --locked -p victory-gpu (without diagnostics)
+  b-portable-no-diag.log
+
+warning: `victory-gpu` (lib) generated 13 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 19.85s
+
+Copied CBV recording test, PORT_CONSTANTS=0, raw twin offset 0
+  b-cbv-recording.log
+
+running 1 test
+test draw::cbv_tests::copied_cbv_tables_avoid_fills_and_refresh_the_retained_copy ... 
+running 1 test
+copied-CBV recording test: raw twin offset 0
+test draw::cbv_tests::copied_cbv_tables_avoid_fills_and_refresh_the_retained_copy ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 722 filtered out; finished in 0.27s
+
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 722 filtered out; finished in 0.32s
+
+
+Parallel-flaky test rerun alone: timeline::report::tests::real_waits_are_recorded_with_who_ended_them
+  b-timeline-alone.log
+running 1 test
+test timeline::report::tests::real_waits_are_recorded_with_who_ended_them ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 722 filtered out; finished in 0.98s
+
+
+Part A parallel-flaky rerun alone: watch::port7_tests::no_write_is_lost_with_port_7
+  a-port7-alone.log
+running 1 test
+test watch::port7_tests::no_write_is_lost_with_port_7 ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 718 filtered out; finished in 0.77s
+
+
+Baseline shader failures: 36
+Final shader failures: 36
+NEW: []
+Resolved: []
+Final GPU run: only the supplied known depth-bounds failure remains.
+Final shader run: exactly the same 36 failing test names as the untouched baseline.

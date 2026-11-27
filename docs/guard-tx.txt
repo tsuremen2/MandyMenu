@@ -1,0 +1,165 @@
+VICTORY_GUARD_TX implementation report
+
+VICTORY_GUARD_TX=1 enables protection transactions; unset/0 selects the legacy
+guard algorithms. VICTORY_FLIP accepts guard_tx (registry size now 30).
+The environment value is cached, but the flip override is read each time.
+
+Protocol
+
+Stable state remains in Guards: protected, clean, absent, held, foreign,
+kernel, changing, aliased and opened. A pending Transition reserves a normalized
+set of block intervals, including physical aliases. Overlapping intervals are
+one ownership domain; disjoint transactions run concurrently. Each reservation
+owns an Arc containing its own completion mutex/condition variable.
+
+A writer reserves under GUARDS, takes a range-local metadata snapshot, removes
+clean/held certifications from the shared state and unpublishes affected bits.
+It releases GUARDS, runs VirtualQuery/VirtualProtect and the existing protection
+run algorithms against the local state, then briefly reacquires GUARDS to merge.
+Alias-table edits first drain reservations and hold GUARDS only while editing
+the table, so transactions see a stable alias graph and reservation boundaries.
+
+A clean block is committed only after its required aliases were protected.
+New clean state is not published here: writes() still journals the answer first
+and calls publish afterwards. Previously published, still-clean state can be
+restored; BESIDE is checked after setting the bit, in the same order as publish.
+Opening invalidates all aliases before the first writable protection. Existing
+open-one-view behavior remains; the other aliases can stay read-only but dirty.
+Kernel intervals, changing intervals, holes, rest periods and MANY_VIEWS retain
+their existing meanings. Waiters recheck state before reserving/protecting.
+
+Failed opens keep protected metadata and PROTECTED bits, so the VEH retains
+ownership and can retry. Mixed blocks open only their plain read-only kernel
+pages, preserving PAGE_GUARD and executable/title protections. A previously
+unowned read-only block is conservatively refused, rather than adopted and
+later made writable. Run coalescing still stops at view and query boundaries.
+
+Mapping lifetime scopes cover the HLE allocation/free/protect paths and physical
+remapping, plus the GPU-owned dedicated allocation/free paths. Mapping intent
+increments a generation under GUARDS and drains existing reservations without
+holding GUARDS. A transaction whose generation changed retains protection
+ownership but abandons clean/held certification; a later asking retries it.
+While mapping scopes are active, new guarding is skipped and answers are dirty.
+Opening remains transactional and runs its syscalls outside GUARDS. Mappers do
+not exclude each other, which avoids serializing their cache callbacks.
+
+Read-only metadata lookups use shared GUARDS under GUARD_TX, independently of
+VICTORY_GUARDS_RWLOCK. Readers see conservative state during a reservation and
+do not wait for its syscalls. Lock-free publication answers are disabled while
+mapping is active; clean-certificate mutation tracking covers the mapping scope.
+
+Lock order and deadlock argument
+
+The flip lifetime gate is taken shared before GUARDS. Transactions release
+GUARDS before syscalls and before waiting on a reservation event. The event
+mutex is released before reacquiring GUARDS. Completion needs GUARDS and short
+metadata locks only; it never acquires MAPPING, ASKING, JOURNAL, the submission
+lock, a shadow cache lock, or an HLE physical-page lock. Alias-table mutation
+waits for transactions before taking its own write lock. The VEH explicitly
+waits for an overlapping transition before emulating/opening a faulting store.
+Its title thread can therefore hold MAPPING shared without preventing completion.
+
+Mapping callbacks may need locks held by refresh callers. Such callers skip
+new protection work while mapping is active instead of waiting for the mapper.
+Multiple mapping scopes share the lifetime gate and never wait for one another
+there. Existing MAPPING serialization of physical remaps is unchanged.
+
+At submission, GUARD_TX flips drain pending protection reservations. Applying
+the switch holds the lifetime gate alone and GUARDS, so no transaction crosses
+the mode change. An active mapper or a writer finishing its metadata section
+can defer application to the next submission; the flip remains pending. This
+avoids waiting for a mapper callback while owning submission/cache locks.
+Ownership survives both flip directions. Legacy mapping scopes use a shared
+lifetime pin too, so enabling the switch cannot overtake one already underway.
+
+Changed paths
+
+* crates/victory-core/src/flip.rs: GUARD_TX registration, parser list/count test.
+* crates/victory-gpu/src/flip.rs: submission rendezvous and deferred application.
+* crates/victory-gpu/src/watch.rs: metadata writer wrapper, shared lookups,
+  protect/cover/open/unguard transactions, VEH waiting, mapping/kernel-write
+  participation, syscall timing, ownership retention before unmapping.
+* crates/victory-gpu/src/watch/tx.rs: reservation protocol, mapping generation,
+  flip lifetime gate, snapshot/merge, safe opens, diagnostics and nine tests.
+* crates/victory-gpu/src/inplace.rs: mapping scope around view registration;
+  reservation drain and metadata serialization around alias-table edits.
+* crates/victory-gpu/src/lib.rs: export the mapping lifetime scope for HLE.
+* crates/victory-gpu/src/private_watch.rs: dedicated allocation lifetime scope.
+* crates/victory-gpu/src/resource.rs: dedicated resource free lifetime scope.
+* crates/victory-hle/src/modules/memoryapi.rs: allocation/change/free scopes;
+  return our guards before the title establishes its own protections.
+* crates/victory-hle/src/modules/xmem.rs: allocation and free scopes; physical
+  remaps participate through the existing title_memory_remapping scope.
+
+Diagnostics
+
+The per-second protection line also emits interval totals for transitions,
+milliseconds in syscalls outside GUARDS, transition waits (count/milliseconds),
+redo/abandon count, global write-lock hold milliseconds and mapping skips.
+The hold timer excludes detached syscall work and event waits. Existing run
+and protection counters remain. Global hold timing measures exclusive holders,
+the contention source in the supplied profile; it is not summed shared-read time.
+
+Validation
+
+All cargo invocations use MSYS2_ARG_CONV_EXCL='*' and
+cmd /c start "" /low /b /wait. Final command tails are in the worktree's
+guardtx-*-verified.log, guardtx-core-proof.log and isolated rerun logs.
+
+cargo build --locked --profile diag -p victory --features diagnostics
+  Finished `diag` profile [optimized + debuginfo] target(s) in 2m 38s
+  Log: guardtx-build-verified.log
+
+cargo test --locked -p victory-gpu --features diagnostics --lib
+  failures: pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws
+  test result: FAILED. 599 passed; 1 failed; 43 ignored; 0 measured;
+  0 filtered out; finished in 20.70s
+  Log: guardtx-gpu-verified.log
+  The known depth-bounds failure is HRESULT 0x80070057 at pipeline/host.rs:1245.
+  It reproduces alone (guardtx-depth-alone.log). An earlier parallel descriptor
+  failure passed alone (guardtx-descriptor-alone.log) and in the final full run.
+
+cargo test --locked -p victory-core --lib
+  test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured;
+  0 filtered out; finished in 0.02s
+  Log: guardtx-core-proof.log
+
+VICTORY_GUARD_TX=1 cargo test --locked -p victory-gpu --features diagnostics
+  --lib watch:: -- --test-threads=1
+  test result: ok. 63 passed; 0 failed; 0 ignored; 0 measured;
+  580 filtered out; finished in 11.43s
+  Log: guardtx-watch-enabled-verified.log
+
+Additional enabled HLE tests: all three modules::memoryapi::tests passed;
+modules::xmem::tests::physical_pages_map_alias_and_unmap passed;
+modules::xmem::tests::a_title_thread_goes_on_using_the_rest_of_a_view passed.
+Logs: guardtx-hle-memoryapi.log, guardtx-hle-alias.log, guardtx-hle-remap.log.
+git diff --check passed. Builds emit existing warnings in unrelated modules.
+
+The nine new tests cover overlapping aliases versus disjoint progress, a real
+VEH store during a paused protection (with MAPPING shared), remap during a
+transition, failed-open ownership, native read-only protection, mapping/cache
+lock inversion, flip drainage, flip deferral and submission registry behavior.
+They run in isolated child test processes with the switch enabled, without a
+GPU. Existing multithreaded write/remap tests also run with the switch enabled.
+
+Limits and risks
+
+Mapping admission and generation are intentionally conservative and global:
+mapping activity can cause unrelated ranges to report dirty or abandon a clean
+result. This may increase copies during streaming. It also means the old watch
+tests that assert immediate clean state interfere with concurrent unrelated
+mapping tests under GUARD_TX; the enabled suite is run with test-threads=1,
+while each concurrency test still creates its own competing threads.
+
+Snapshot allocation and alias enumeration add CPU work inside the short
+metadata sections. There is no emulator performance claim: the game was not
+run. Use the new hold/syscall/wait/skip counters for the requested live A/B.
+Mappings and title protection changes must use the runtime notification/lifetime
+paths; arbitrary unannounced host mapping changes cannot be made transactional.
+Persistent OS protection failures retain ownership rather than silently losing
+the handler's ability to resolve a read-only page.
+
+No game, victory run, GPU-test opt-in, precompile/warm/shader command, push,
+process termination, deletion, or cleanup of existing files was performed.
+Local build/test logs are intentionally retained outside the commit.

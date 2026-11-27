@@ -1,0 +1,117 @@
+Proudnoob4 picture ports into proud-picture
+Source: Proudnoob4/VIctory-NVIDIA nvidia-hybrid-v2, 2dea82921.
+Base: base7900 = 403f532819c16eca011527b803e758a5a3f7e682; shared merge-base 0a43566.
+Nine item commits. No game run, precompilation/warming, push, process termination,
+or destructive file operation was performed. Requested Cargo commands use the
+specified cmd/start /low /b /wait wrapper. Test TEMP remains the system TEMP.
+
+Item | Commit | Classification | Switches/default | Guest cache key | Intended picture effect
+1 | b34fb21c9 | adapt (algorithm copies) | VICTORY_NAN_SCRUB=0; VICTORY_AMBIENT_MOST unset; VICTORY_VIDEO_PLANES=0; VICTORY_PIPELINE_WAIT_ONCE=0; VICTORY_TARGET_VARIANTS=0; VICTORY_CONSTANT_MARKS=0 | yes: NAN_SCRUB, CONSTANT_MARKS; no: runtime/host-only settings | Stop NaN/Inf spreading through bloom/temporal history (candidate black-sun fix); bound excess ambient light; refresh intro video planes; correct render-target formats and constant-buffer slot interpretation. Wait-once bounds repeated stalls but can drop draws until ready.
+2 | 8a066dd6a | copy (cache integration adapted) | VICTORY_BVH_MISS=0 | yes | End stale BVH walks with misses while the structure builder is off.
+3 | 977531e34 | adapt | VICTORY_AMBIENT_REFLECT_PROUD=0; existing VICTORY_AMBIENT_REFLECT supplies the cap | no: host HLSL compiled with selected define | Use Proudnoob4's maximum of local/global ambient luminance to cap excessive reflections, without replacing the default Belobug formula.
+4 | 8cc002bca | adapt | VICTORY_WAVE_RECOVERY=0 | yes | Recover transmission/window kernels through SCC materialization, ordered LDS uniformity, and narrowly constrained scene/driver retries.
+5 | f2ddf8c6c | adapt (algorithm copies) | VICTORY_CASCADE_EXACT=0 | yes | Exact Wave32 cascade handling through far-jump early-outs and scalar copy-through-phi recognition. Existing deep-skip exclusions still win.
+6 | 7ed8ee91a | adapt (guard copied) | VICTORY_GROUP_SYNC unset/2 = guard off; auto = on; existing 0/1 unchanged | yes: parsed mode | Keep fences while avoiding divergent single-console-wave group waits on narrower hosts. Multi-console-wave groups retain synchronization.
+7 | c9fc1165a | adapt (production hazard analysis copied verbatim) | VICTORY_LDS_HAZARDS=0; VICTORY_SPLIT_LDS_COALESCE=0; VICTORY_LDS_FLAGS defaults on only inside the opt-in hazard path and =0 disables that sub-proof | yes: all three | Recover provably safe split-wave LDS regions and refuse known overlaps; retain write hazards while coalescing consecutive reads/post-barrier synchronization. Paired meeting protocol remains unchanged.
+8 | d1905106f | adapt (correctness copied) | VICTORY_EARLY_DEPTH=0 | yes | Keep glass prepass depth/motion UAV writes off pixels hidden by foreground geometry. Depth/stencil/coverage-export exclusions retained.
+9 | 8bf4525ab | adapt | VICTORY_CARD_COMPARE_SEPARATE=0; VICTORY_AMBIENT_DEPTH_SRV=0 | no | Fix D3D12 538 buffer state decay and 646 ambient SRV/UAV binding. Both direct and emitter-worker submissions are covered.
+
+All newly selectable behaviors are OFF by default. AMBIENT_MOST is a numeric alias:
+unset preserves the existing AMBIENT_LEFT behavior (default 4); an explicitly set
+AMBIENT_LEFT retains precedence, including its supported zero value. MOST=4 restores
+the old default cap. Ambient reflection's original numeric name already existed,
+so REFLECT_PROUD is an additional mode switch; REFLECT=0 disables both formulas.
+No implementation is classified as replace: existing paths are retained.
+
+Provenance and exclusions
+- 77e13a974: trustno1-coder; constant marks from GamingRipperDoc/fx#1216;
+  target variants from fxceless a35c557393; video from bodnjenie14/fx#489.
+  Faces already in c53e992e0: left intact. TARGET_VARIANTS and CONSTANT_MARKS
+  are separable correctness changes. VIDEO_HOT_FRAMES/relook scheduling and
+  unrelated batch performance work are excluded.
+- 24a479d32: trustno1-coder. Existing dynamic RT no-hit word/builder policies remain.
+- ae861b4ca: hybrid local. Existing reflection infrastructure is beloooo's.
+  SSE4a EXTRQ/INSERTQ patch excluded: it replaces fault emulation with native
+  stubs but retains the same extraction/insertion values and high-qword zeroing.
+  AUTO_A and gameinput changes are unrelated.
+- 160b1468b: codec-d/cool_fox (8cc31ab3, f4b48ad7), through Proudnoob4 Batch 9.
+  7fba1ba0a already supplies exact descriptor guards, scalar lane restoration,
+  mask-SCC classification, and retry support. Batch 9 contains no slot-table/
+  TypedUav changes or d16 tests to port. Our broader lane-uniform fixed point and
+  paired-wave policy remain; recovery adds the source's ordered/unguarded gate.
+- 33b046b3a: avatarmanz PR #82 / sawetco 4fd34fdd6, adapted from fxceless
+  eaeb8f173a690f5d4a7febbbb1d67d186cf84e15 (Bruno Magalhaes credited upstream).
+  CPU fixtures and rejection checks are included; no new hardware dispatch test.
+- 37fbd9f6b: avatarmanz PR #109; descriptor-pool changes excluded.
+- 342111de5 / 5d6bdc9ef: klbf#50 and split_lds correctness-preserving coalescing.
+  The monotonic flag proof is a source-tree dependency and is copied. NV_FLOAT,
+  DXIL LICM, LDS forwarding, barrier deduplication, host smart barriers,
+  LDS_REGION_RACE and LDS_WRITE_ONLY_OK bypasses are excluded. The optimizer
+  passes are not required by the selected correctness paths. Coalescing alone
+  reduces redundant synchronization; it is not evidence of a visual fix.
+- 6fc2c52af: fxceless PR #907. No GPU timing or smart-barrier ports.
+- bf285c59f includes both requested trustno1 fixes. Also inspected d1fe0bd0151
+  and c05b44b34a5 from the existing object store; no fetch needed. Original author:
+  Jeremy Goldberg (@jeremygold02), trustno1 PRs #1/#2, ebf3d3c9 / 7480e961.
+  No SET_CACHE/FIND_BUCKETS/COPY_COMPARE/REFRESH_ONCE/ASK changes imported.
+All commit messages carry the requested Co-Authored-By trailer.
+
+Proudnoob4 launcher dependencies and skip-list interaction
+Read from ../cmp/proud/scripts/play-nvidia.ps1; that worktree was not modified.
+- Explicit picture values: NAN_SCRUB=1; AMBIENT=0.8, AIR=1.5, MOST=2;
+  BVH_MISS=1; PIPELINE_WAIT_MS=10000. WAIT_ONCE is implicit-on in that source,
+  but needs =1 here. VIDEO_PLANES is also implicit-on there and opt-in here.
+- TARGET_VARIANTS is implicit-on in the source code despite the commit prose
+  calling it off; this port explicitly defaults off. CONSTANT_MARKS stays opt-in.
+- REFLECT_PROUD selects the hybrid formula. The referenced play-nvidia.ps1
+  does not explicitly set AMBIENT_REFLECT; our preset uses our existing 0.5.
+- Recovery, cascades, early depth and hazard analysis are unconditional in the
+  corresponding source code; coalescing is implicit-on, GROUP_SYNC defaults auto.
+  Their opt-ins are explicit in our preset. Batch 14 validation fixes are also
+  unconditional there and opt-in here.
+- DYNAMIC_SLOTS=524288 uses existing heap capacity support, not the excluded
+  descriptor-pool port. COMPOSE=1 uses existing Series S plane composition.
+  RENDER_SCALE=0.5 and OWN_UPSCALER=1 already exist and do not depend on these
+  ports. They are intentionally not forced by the picture preset: keep resolution
+  fixed between A/B runs. Quality changes RELAY=1, CARD_STEPS=0 and
+  TEXTURE_NO_WAIT=0; those are existing controls, outside this picture port.
+- The source rt_off_hashes.txt has exactly 1,034 distinct hashes (1,000
+  raytracing resolves + 34 traced-shadow hashes according to the source commit).
+  A verbatim copy is scripts/proud-picture-rt-off-hashes.txt. Our existing
+  049459e0c78e0d50 is absent; the preset explicitly appends it for a 1,035-hash
+  union because -More replaces, rather than automatically merges, that value.
+- Neither water volumetric hash 5dc3b25986622949 / 6f225b641c5b0708 nor any
+  of the 14 cascade exclusions is in Proudnoob4's RT skip list. WAVE_DEEP_SKIPS_NOT
+  controls translation forms; it does not skip draws. SKIP_PIPELINES is diagnostics
+  only, so use a diagnostics build. Existing SKIP_FILE entries are added at runtime.
+- Our existing RT_HIT_FALLBACK=all overlaps with BVH_MISS but is not removed.
+  BVH_MISS forces misses regardless of builder readiness; do not use this
+  ray-off preset to assess a functioning ray-tracing builder.
+
+Preset
+Dot-source scripts/proud-picture-settings.ps1 to obtain the ready $ProudPicture
+hashtable (26 settings). It runs nothing and changes no environment variables.
+It keeps WAVE_PAIRS=0 and all 14 deep-skip exclusions. The separate
+$ProudPictureCascadeProbe clone clears only WAVE_DEEP_SKIPS_NOT so you can
+assess the exact cascade form on those programs. Existing DEEP_SKIPS=0 or ONLY
+constraints still apply. Both presets enable every ported feature.
+
+Risks and limits
+This is a port for visual A/B, not a verified cure on the RTX 5070 Ti. No game,
+water/sun/cascade captures, performance comparison, or full shader-archive
+precompile was run. The two water shaders' recovery remains unverified.
+NaN/Inf scrubbing and ambient caps intentionally change values; the hybrid
+reflection mode ignores the reflection floor in estimate mode. Constant marks
+can expose slots whose metadata is not yet populated. Target variants may add
+pipeline compilation hitches; WAIT_ONCE can omit draws until compilation ends.
+A blanket BVH miss intentionally discards valid hits too. The RT skip list removes
+whole passes and is not equivalent to fixing their shaders. The source's LDS proof
+retains its original assumptions; unsafe race overrides were not added.
+New source/settings give new shader cache identities; the first visual run may
+compile again. Most settings are read once: relaunch between A/B configurations.
+Comparison-list separation moves the compare outside existing end-of-submission
+timestamp brackets; do not interpret timing changes as a speed claim.
+
+Validation results and tails are in docs/proud-picture-proof.txt.
+Full logs, the baseline source archive and porting helpers remain under
+.picture-port/ (untracked, inside this worktree); nothing was deleted.

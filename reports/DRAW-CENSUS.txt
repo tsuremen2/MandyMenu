@@ -1,0 +1,35 @@
+Part A: diagnostics draw census
+
+VICTORY_DRAW_CENSUS=1 (default off), diagnostics builds only, startup-only.
+The existing per-second Meter prints "draw census per frame:".
+
+Groups: direct/indexed/indirect/indexed-indirect/mesh/indirect-mesh,
+compute/indirect-compute, unsupported indirect; title pipeline kind (including
+mesh+amplification); colour count, depth yes/no, colour vs no-colour/depth-only,
+and largest view size bucket: 1x1, <=512, <=1024, <=2048, full>2048 or unknown.
+Compute ignores stale graphics target state. Calls, not instances, are counted.
+Top 12 ordered target-set signatures include resource identity, view description
+(format/subresource) and dimensions. Hashes are run-local. Shares use all graphics
+calls including CPU drops, excluding compute. Each group/signature shows calls,
+sent calls, no-host pipeline drops, other CPU drops, and empty indirect counts.
+
+Empty indirect records are read from clamped GPU arguments, respecting the GPU
+count buffer; CPU copies of arguments are never treated as authoritative. The
+census snapshots arguments immediately before ExecuteIndirect into pooled
+readbacks and reads them at existing list landings. No rendering decision, title
+bytes, waits or submissions change. GPU barriers/copies add overhead while ON.
+This is a diagnostic, not a benchmark mode. More than 16 MiB of arguments per
+call or failed allocations count as unread. Landed empty counts may lag recording
+by an interval. Repeat submissions contribute repeated landed counts; recorded
+calls count once even if the recording is never submitted. Off: cached switch
+branches, no census locks, allocations, pipeline requests or GPU commands.
+
+Validation (out/cbv-proof):
+  a-gpu.log: 673 passed; 2 failed; 44 ignored (40.78s)
+    pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws: known
+    watch::port7_tests::no_write_is_lost_with_port_7: parallel failure
+  a-port7-alone.log: 1 passed; 0 failed (0.77s), rerun alone
+  a-census.log: 3 passed; 0 failed
+Tests cover bucket edges, mesh/compute separation and compute OM exclusion,
+indirect count tails, and zero dimensions. Final full build/test proof follows
+with part B. No game, warm, precompile, push or destructive command was run.

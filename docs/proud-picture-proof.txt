@@ -1,0 +1,111 @@
+Proud picture port validation (2026-11-27)
+Source commit: 8bf4525ab66202d42c04910852df14a5dd3b9e3e
+
+Every requested Cargo command was launched using MSYS2_ARG_CONV_EXCL=* and
+cmd /c start "" /low /b /wait. CARGO_TARGET_DIR is this worktree/target; TEMP
+was left at the normal system directory. VICTORY_GPU_TESTS was never enabled.
+
+cargo build --locked --profile diag -p victory --features diagnostics
+Log: .picture-port/build-proof.log
+   Compiling victory-hle v0.1.0 (<checkout>\crates\victory-hle)
+warning: `victory-gpu` (lib) generated 5 warnings (run `cargo fix --lib -p victory-gpu` to apply 1 suggestion)
+   Compiling victory v0.1.0 (<checkout>\apps\victory)
+    Finished `diag` profile [optimized + debuginfo] target(s) in 2m 32s
+
+cargo test --locked -p victory-shader --lib
+Log: .picture-port/shader-proof.log
+    emit::valu_tests::v_min3_max3_med3_integer_forms_match_rdna2
+    emit::valu_tests::v_sin_and_v_cos_f16_reduce_large_turns
+    emit::valu_tests::v_sin_and_v_cos_f32_reduce_large_turns
+    emit::waterfall_tests::lanes_sample_the_entry_their_offset_names_in_the_console_waterfall
+    emit::waterfall_tests::lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx
+
+test result: FAILED. 340 passed; 36 failed; 6 ignored; 0 measured; 0 filtered out; finished in 8.34s
+
+error: test failed, to rerun pass `-p victory-shader --lib`
+
+cargo test --locked -p victory-gpu --features diagnostics --lib
+Log: .picture-port/gpu-final.log
+failures:
+
+---- pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws stdout ----
+
+thread 'pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws' (8664) panicked at crates\victory-gpu\src\pipeline\host.rs:1333:79:
+called `Result::unwrap()` on an `Err` value: Error { code: HRESULT(0x80070057), message: "The parameter is incorrect." }
+
+
+failures:
+    pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws
+
+test result: FAILED. 614 passed; 1 failed; 43 ignored; 0 measured; 0 filtered out; finished in 31.98s
+
+error: test failed, to rerun pass `-p victory-gpu --lib`
+
+cargo test --locked -p victory-core --lib
+Log: .picture-port/core-final.log
+test policy::tests::rejects_paths_inside_this_repo ... ok
+test policy::tests::rejects_other_clones_via_marker ... ok
+test policy::tests::resolves_dot_dot_in_a_path_that_does_not_exist_yet ... ok
+test bench::tests::flip_bootstrap_is_deterministic_and_needs_two_pairs ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Baseline comparison: base7900 = 403f532819c16eca011527b803e758a5a3f7e682,
+archived under .picture-port/base7900 without modifying another worktree.
+cargo test --locked --manifest-path .picture-port/base7900/Cargo.toml -p victory-shader --lib
+test result: FAILED. 317 passed; 36 failed; 6 ignored; 0 measured; 0 filtered out; finished in 14.05s
+Exactly the same 36 failures before/after; 23 additional passing shader tests.
+No additional GPU parallel-flaky failures occurred, so none needed isolated reruns.
+
+The 36 shared shader failures (existing PSV validation / no SM 6.6 device):
+emit::barycentric_tests::first_half_values_render_on_hardware_and_warp
+emit::intersect_tests::the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card
+emit::intersect_tests::the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card
+emit::intersect_tests::the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card
+emit::intersect_tests::the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card
+emit::rect::tests::the_rectangle_stage_is_a_geometry_shader
+emit::valu_tests::a_branch_to_fallthrough_keeps_both_values_at_a_join
+emit::valu_tests::bfe_signed_and_unsigned_match_rdna2
+emit::valu_tests::cvt_16bit_int_from_f16_saturates_and_honors_modifiers
+emit::valu_tests::ds_min_max_f32_are_atomic_across_waves
+emit::valu_tests::f16_max_and_min_order_negative_zero_below_positive_zero
+emit::valu_tests::f16_omod_applies_before_clamp
+emit::valu_tests::max_and_min_order_negative_zero_below_positive_zero
+emit::valu_tests::normalized_buffer_formats_load_correctly_rounded_quotients
+emit::valu_tests::normalized_buffer_formats_load_their_ends_exactly
+emit::valu_tests::normalized_codes_truncate_back_to_themselves
+emit::valu_tests::packed_add_selects_halves_of_inline_constants
+emit::valu_tests::scalar_quad_masks_pack_nibbles_and_set_scc
+emit::valu_tests::signed_64_bit_operands_sign_extend_their_literal
+emit::valu_tests::tbuffer_d16_loads_pack_two_channels_per_dword
+emit::valu_tests::v_cmp_class_f16_matches_rdna2
+emit::valu_tests::v_cmp_lg_is_false_for_nan
+emit::valu_tests::v_cvt_f16_u16_and_i16_widen_the_integer_first
+emit::valu_tests::v_cvt_f32_f64_matches_ieee754
+emit::valu_tests::v_cvt_norm_i16_and_u16_f16_round_the_exact_product
+emit::valu_tests::v_cvt_off_f32_i4_uses_the_signed_low_nibble
+emit::valu_tests::v_cvt_u16_and_i16_f16_saturate
+emit::valu_tests::v_fract_f16_never_returns_one
+emit::valu_tests::v_fract_f32_never_returns_one
+emit::valu_tests::v_med3_f16_matches_rdna2_with_nan
+emit::valu_tests::v_med3_f32_matches_rdna2_with_nan
+emit::valu_tests::v_min3_max3_med3_integer_forms_match_rdna2
+emit::valu_tests::v_sin_and_v_cos_f16_reduce_large_turns
+emit::valu_tests::v_sin_and_v_cos_f32_reduce_large_turns
+emit::waterfall_tests::lanes_sample_the_entry_their_offset_names_in_the_console_waterfall
+emit::waterfall_tests::lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx
+
+Other checks:
+- git diff base7900 --check: clean.
+- All nine new translation setting names and parsed GROUP_SYNC are keyed.
+- LDS analysis production section matches 342111de5 verbatim.
+- DXIL optimizer source is unchanged; NV_FLOAT was not imported.
+- 32 ambient HLSL compiles passed using D3DCompile directly (no GPU dispatch):
+  8 passes x default / NAN_SCRUB / PROUD_REFLECT / both.
+- PowerShell preset parsed and executed as data only: 26 keys; 1,035 unique
+  skip hashes; 14 retained cascade exclusions; separate probe clears only those.
+- Copied RT list matches 2dea82921 verbatim (1,034 unique entries).
+
+Limitations: these are build, CPU translation/analysis and library checks.
+Existing hardware tests may skip when no suitable device is available.
+No in-game visual result is claimed.
