@@ -1,0 +1,38 @@
+[package]
+name = "mandymenu"
+description = "MandyMenu as a drop-in DLL for any VIctory build (xinput1_4.dll beside victory.exe)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# The file Windows looks for beside victory.exe before its own: xinput1_4.dll.
+name = "xinput1_4"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[features]
+default = ["menu"]
+# The menu's box (spawn.rs draws it only with one of these).
+menu = []
+diagnostics = []
+
+[dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

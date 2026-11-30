@@ -39,6 +39,28 @@ another copy of the game. Your lists and the menu's `settings.txt` go in
 `Documents\MandyMenu`. If the game runs badly, try the Series S profile; if it
 crashes, safe mode. Still stuck? Ask in the Discord above.
 
+## Use it with your own VIctory build *(experimental)*
+
+Already playing on another VIctory fork? MandyMenu also comes as one file,
+**`xinput1_4.dll`**, that works with any VIctory build:
+
+1. Get `xinput1_4.dll`: build it with
+   `cargo build --locked --release -p mandymenu` (it lands in
+   `target\release\xinput1_4.dll`).
+2. Put it in the folder of **your** `victory.exe`, next to it.
+3. Start the game the way you always do, and press **F5** in game.
+
+Windows loads it in place of its own `xinput1_4.dll`, and it passes every
+controller call on to the real one, so your pad works as before. It finds the
+game, runs the menu on the game's input reads, and draws the box in a window
+of its own over the game. That needs the game windowed or borderless, not
+exclusive fullscreen. Your lists, `settings.txt` and a `mandymenu.log` go in
+`Documents\MandyMenu`, or in `VICTORY_SPAWN_DATA` if you set it.
+
+To turn it off, take the DLL out (or set `VICTORY_SPAWN=0`). With this repo's own
+build you don't need it: MandyMenu is already built in, and the DLL stays off
+there.
+
 ## What it has
 
 - **Player**: heal and repair, god mode on / off, wanted level up / down / clear,
@@ -85,7 +107,10 @@ cargo build --locked --release -p victory --features menu
 DLLs (`build\native\bin\x64`) in `target\release\D3D12`.
 The `menu` feature draws the menu box without the emulator's diagnostics.
 The menu is `crates/victory-hle/src/modules/spawn.rs`; its box is
-`crates/victory-gpu/src/host/panel.rs`.
+`crates/victory-gpu/src/host/panel.rs`. The standalone DLL
+(`cargo build --locked --release -p mandymenu`) is `crates/mandymenu`: it
+compiles the same menu and adds its own tick hook, box window and XInput
+pass-through.
 
 ## Run
 
