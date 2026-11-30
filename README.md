@@ -1,5 +1,7 @@
 # MandyMenu
 
+**Join the MandyMenu Discord: <https://discord.gg/xYp9Cfbzqv>**
+
 An in-game mod menu for GTA VI (Xbox Series build 1.0.2.1), running on the
 VIctory compatibility layer. Developed by Tsuremen.
 
