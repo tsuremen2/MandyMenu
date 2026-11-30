@@ -34,6 +34,7 @@ pub mod rpcrt4;
 pub mod spawn;
 pub mod speech;
 pub mod storage;
+pub mod vipatch;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;

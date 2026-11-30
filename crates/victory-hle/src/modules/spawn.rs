@@ -32,7 +32,7 @@
 //! located in the Xbox image; the code here is our own.
 
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -231,6 +231,8 @@ struct State {
     note: String,
     phase: Phase,
     last: Instant,
+    /// Mandy's looks, read when their menu is opened.
+    outfits: Vec<(u32, u32)>,
 }
 
 /// Runs of places with the same category, in the list's order.
@@ -285,6 +287,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         note: String::new(),
         phase: Phase::Idle,
         last: Instant::now(),
+        outfits: Vec::new(),
     })
 });
 
@@ -366,9 +369,20 @@ pub fn tick() {
     if *MENU_ON && !SCRIPT.tried.swap(true, Ordering::Relaxed) {
         // SAFETY: the checked title image.
         unsafe { hook_scripts(base) };
+        super::vipatch::load_settings();
+        // SAFETY: as above.
+        unsafe { super::vipatch::hook_view(base) };
     }
+    // SAFETY: the checked title image, on the menu's tick.
+    unsafe { super::vipatch::weather_step(base) };
     if let Some(said) = SCRIPT.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
         state.note = said;
+    }
+    if SCRIPT.hooked.load(Ordering::Relaxed) {
+        // SAFETY: the checked title image, on the menu's tick.
+        if let Some(said) = unsafe { world_step(base) } {
+            state.note = said;
+        }
     }
     if let Some(bench) = &*BENCH {
         // SAFETY: the checked title image, on a title thread.
@@ -381,7 +395,7 @@ pub fn tick() {
     let mut chosen = None;
     if state.open {
         let state = &mut *state;
-        let lists = Lists { models: &state.models, items: &state.items, places: &state.places, categories: &state.categories };
+        let lists = Lists { models: &state.models, items: &state.items, places: &state.places, categories: &state.categories, outfits: &state.outfits };
         let (screen, cursor) = *state.stack.last().unwrap();
         let items = count(screen, &lists).max(1);
         let step = match pressed {
@@ -402,6 +416,14 @@ pub fn tick() {
         } else if pressed[0] {
             match item(screen, cursor, &lists).1 {
                 Choice::Open(next) => {
+                    if next == Screen::MandyOutfits {
+                        // SAFETY: the checked title image, on the menu's tick.
+                        state.outfits = unsafe { mandy_outfits(base) };
+                        tracing::info!(outfits = ?state.outfits.iter().map(|(pack, look)| format!("{pack:08x}/{look:08x}")).collect::<Vec<_>>(), "spawn: mandy's looks");
+                        if state.outfits.is_empty() {
+                            state.note = "NO OUTFITS LISTED FOR HER".to_owned();
+                        }
+                    }
                     if next == Screen::Items {
                         // The title's own table, named where a name is known.
                         // SAFETY: as above.
@@ -459,6 +481,7 @@ pub fn tick() {
                         // The title's own script makes the spare protagonist.
                         *WANTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(model);
                         let here = position(player);
+                        SCRIPT_WORK.store(true, Ordering::Relaxed);
                         *SCRIPT.awaited.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Awaited {
                             // Both fixed characters are protagonists (spare == true):
                             // an existing spare or the next one made can be used.
@@ -478,6 +501,23 @@ pub fn tick() {
                 "NO SCRIPT HOOK".to_owned()
             };
             tracing::info!(model = format_args!("{model:016x}"), result = %state.note, "spawn: character requested");
+        }
+        Some(Choice::MandyOutfit(i)) => {
+            let chosen = state.outfits.get(i).map_or(0, |&(pack, look)| u64::from(pack) << 32 | u64::from(look));
+            MANDY_LOOK.store(chosen, Ordering::Relaxed);
+            // SAFETY: the checked title image, on the menu's tick.
+            state.note = unsafe {
+                if chosen == 0 {
+                    "NEW MANDYS: ANY OUTFIT".to_owned()
+                } else if chosen_look(base).is_none() {
+                    "THAT OUTFIT DID NOT MAKE A LOOK".to_owned()
+                } else {
+                    match outfit_target(base) {
+                        None => format!("OUTFIT {} FOR NEW MANDYS", i + 1),
+                        Some(ped) => redress(base, ped),
+                    }
+                }
+            };
         }
         Some(Choice::Go(goal)) => {
             // SAFETY: the checked title image, on a title thread.
@@ -513,7 +553,7 @@ pub fn tick() {
     // The box is available with either the menu or diagnostics feature.
     #[cfg(any(feature = "diagnostics", feature = "menu"))]
     victory_gpu::panel_menu(state.open.then(|| {
-        let lists = Lists { models: &state.models, items: &state.items, places: &state.places, categories: &state.categories };
+        let lists = Lists { models: &state.models, items: &state.items, places: &state.places, categories: &state.categories, outfits: &state.outfits };
         let (screen, cursor) = *state.stack.last().unwrap();
         rendered(screen, cursor, &lists, &state.note)
     }));
@@ -544,6 +584,10 @@ enum Screen {
     Places(usize),
     World,
     Credits,
+    /// Mandy's looks, as her model lists them.
+    MandyOutfits,
+    /// Settings ported from ZiZc3's VI-Patch.
+    Settings,
 }
 
 /// What choosing an item does.
@@ -558,6 +602,18 @@ enum Choice {
     BecomeNearest,
     /// The player becomes a protagonist made by the title's script.
     BecomeProtagonist(u64),
+    /// A copy made by the engine's own clone: of the player, or of the ped
+    /// nearest it (story ones too: a copy only reads its original).
+    Clone(Cloned),
+    /// The player becomes the last copy made.
+    BecomeClone,
+    /// A new ped of the named model made by the engine next to the player;
+    /// `true`: the player then becomes it.
+    MakeModel(&'static str, bool),
+    /// Mandy mode on or off: every ped about, and each that turns up, swapped for a Mandy.
+    MandyMode(bool),
+    /// One of Mandy's looks onto the Mandy the player is, or the nearest.
+    MandyOutfit(usize),
     /// The wanted level set outright.
     Wanted(u64),
     /// A model of the list.
@@ -566,6 +622,10 @@ enum Choice {
     Give(usize),
     Go(Goal),
     NextWeather,
+    /// First person or back to third (the player on foot).
+    SwitchView,
+    /// The weather fix on or off: the story chapter's season.
+    WeatherFix(bool),
     /// Hours from now.
     HourBy(i32),
     HourAt(i32),
@@ -579,9 +639,11 @@ struct Lists<'a> {
     items: &'a [(u32, String)],
     places: &'a [Place],
     categories: &'a [(String, usize, usize)],
+    /// Mandy's looks: (pack, look id).
+    outfits: &'a [(u32, u32)],
 }
 
-const MAIN: [(&str, Screen); 8] = [
+const MAIN: [(&str, Screen); 9] = [
     ("PLAYER", Screen::Player),
     ("CHARACTERS", Screen::Characters),
     ("VEHICLES", Screen::Vehicles),
@@ -589,7 +651,13 @@ const MAIN: [(&str, Screen); 8] = [
     ("TELEPORT", Screen::Teleport),
     ("PLACES", Screen::Categories),
     ("WORLD", Screen::World),
+    ("SETTINGS", Screen::Settings),
     ("CREDITS", Screen::Credits),
+];
+const SETTINGS: [(&str, Choice); 3] = [
+    ("FIRST / THIRD PERSON", Choice::SwitchView),
+    ("WEATHER FIX ON", Choice::WeatherFix(true)),
+    ("WEATHER FIX OFF", Choice::WeatherFix(false)),
 ];
 const PLAYER: [(&str, Choice); 7] = [
     ("HEAL AND REPAIR", Choice::Heal),
@@ -600,9 +668,17 @@ const PLAYER: [(&str, Choice); 7] = [
     ("CLEAR WANTED LEVEL", Choice::Wanted(0)),
     ("BECOME NEAREST PED", Choice::BecomeNearest),
 ];
-const CHARACTERS: [(&str, Choice); 2] = [
+const CHARACTERS: [(&str, Choice); 10] = [
     ("JASON", Choice::BecomeProtagonist(PROTAGONISTS[0])),
     ("LUCIA", Choice::BecomeProtagonist(PROTAGONISTS[1])),
+    ("MANDY", Choice::MakeModel("cs_mandy", true)),
+    ("SPAWN MANDY NEXT TO ME", Choice::MakeModel("cs_mandy", false)),
+    ("MANDY OUTFITS", Choice::Open(Screen::MandyOutfits)),
+    ("MANDY MODE ON", Choice::MandyMode(true)),
+    ("MANDY MODE OFF", Choice::MandyMode(false)),
+    ("CLONE NEAREST PED", Choice::Clone(Cloned::Nearest)),
+    ("CLONE ME", Choice::Clone(Cloned::Me)),
+    ("BECOME LAST CLONE", Choice::BecomeClone),
 ];
 const TELEPORT: [(&str, Choice); 4] = [
     ("FORWARD 25 M", Choice::Go(Goal::Forward)),
@@ -611,13 +687,16 @@ const TELEPORT: [(&str, Choice); 4] = [
     ("GO TO SAVED SPOT", Choice::Go(Goal::Saved)),
 ];
 /// Who made it, and whose research it builds on.
-const CREDITS: [&str; 6] = [
+const CREDITS: [&str; 9] = [
     "MANDYMENU",
     "DEVELOPED BY TSUREMEN",
     "",
     "PS5 MENU RESEARCH - XEMO",
     "GTA6 NATIVE DB - XEMO",
     "GITHUB.COM/ONLYMOISTIES",
+    "VI-PATCH SETTINGS - ZIZC3",
+    "WEATHER - TAPION-, IDARIUS",
+    "GITHUB.COM/ZIZC3/VI-PATCH",
 ];
 const WORLD: [(&str, Choice); 5] = [
     ("NEXT WEATHER", Choice::NextWeather),
@@ -639,6 +718,8 @@ fn title(screen: Screen, lists: &Lists) -> String {
         Screen::Places(category) => lists.categories.get(category).map_or(String::new(), |c| c.0.to_uppercase()),
         Screen::World => "WORLD".to_owned(),
         Screen::Credits => "CREDITS".to_owned(),
+        Screen::MandyOutfits => "MANDY OUTFITS".to_owned(),
+        Screen::Settings => "SETTINGS".to_owned(),
     }
 }
 
@@ -654,6 +735,8 @@ fn count(screen: Screen, lists: &Lists) -> usize {
         Screen::Places(category) => lists.categories.get(category).map_or(0, |c| c.2),
         Screen::World => WORLD.len(),
         Screen::Credits => CREDITS.len(),
+        Screen::MandyOutfits => lists.outfits.len() + usize::from(!lists.outfits.is_empty()),
+        Screen::Settings => SETTINGS.len(),
     }
 }
 
@@ -679,6 +762,12 @@ fn item(screen: Screen, i: usize, lists: &Lists) -> (String, Choice) {
             .map(|place| (place.name.to_uppercase(), Choice::Go(Goal::Spot(place.at)))),
         Screen::World => fixed(&WORLD),
         Screen::Credits => CREDITS.get(i).map(|&line| (line.to_owned(), Choice::Nothing)),
+        Screen::MandyOutfits => match lists.outfits.get(i) {
+            Some(&(_, look)) => Some((format!("OUTFIT {} ({look:08X})", i + 1), Choice::MandyOutfit(i))),
+            None if i == lists.outfits.len() && i > 0 => Some(("ANY OUTFIT".to_owned(), Choice::MandyOutfit(i))),
+            None => None,
+        },
+        Screen::Settings => fixed(&SETTINGS),
     };
     found.unwrap_or((String::new(), Choice::Nothing))
 }
@@ -733,6 +822,8 @@ unsafe fn act(base: usize, choice: Choice) -> String {
             Choice::WantedUp => cheat(CHEAT_WANTED_UP, "WANTED LEVEL UP"),
             Choice::WantedDown => cheat(CHEAT_WANTED_DOWN, "WANTED LEVEL DOWN"),
             Choice::NextWeather => cheat(CHEAT_WEATHER, "NEXT WEATHER"),
+            Choice::SwitchView => super::vipatch::switch_view(),
+            Choice::WeatherFix(on) => super::vipatch::set_weather_fix(on),
             Choice::HourBy(by) => hour((*((base + CLOCK_HOUR) as *const i32) + by).rem_euclid(24)),
             Choice::HourAt(at) => hour(at),
             Choice::God(_) | Choice::Wanted(_) => {
@@ -762,14 +853,76 @@ unsafe fn act(base: usize, choice: Choice) -> String {
                     _ => String::new(),
                 }
             }
+            Choice::Clone(of) => {
+                if !SCRIPT.hooked.load(Ordering::Relaxed) {
+                    return "NO SCRIPT HOOK".to_owned();
+                }
+                *CLONE_ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(of);
+                "CLONE ASKED".to_owned()
+            }
+            Choice::MakeModel(name, take) => {
+                if !SCRIPT.hooked.load(Ordering::Relaxed) {
+                    return "NO SCRIPT HOOK".to_owned();
+                }
+                let mut making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if making.is_some() {
+                    return "STILL MAKING THE LAST ONE".to_owned();
+                }
+                *making = Some(Making {
+                    hash: model_hash(name),
+                    name,
+                    take,
+                    phase: MakePhase::Asked,
+                    since: Instant::now(),
+                    looked: Instant::now(),
+                    before: Vec::new(),
+                    spot: [0.0; 3],
+                    heading: 0.0,
+                    place: None,
+                    replace: None,
+                });
+                "LOADING THE MODEL".to_owned()
+            }
+            Choice::MandyMode(on) => mandy_mode(on),
+            Choice::BecomeClone => {
+                let handle = LAST_CLONE.load(Ordering::Relaxed);
+                match made_ped(base, handle, None) {
+                    Some(clone) if clone != *((base + PLAYER_PED) as *const usize) => {
+                        let model = *((clone + ENTITY_MODEL) as *const usize);
+                        let model = if model == 0 { 0 } else { *((model + MODEL_HASH) as *const u64) };
+                        if is_story(clone, model) {
+                            return "THIS CLONE IS NOT SAFE TO BECOME".to_owned();
+                        }
+                        if take_over(base, clone) { "BECAME THE CLONE".to_owned() } else { "NOT BECOME THE CLONE".to_owned() }
+                    }
+                    Some(_) => "YOU ARE THE CLONE".to_owned(),
+                    None => "NO CLONE. CLONE SOMEONE FIRST".to_owned(),
+                }
+            }
             Choice::BecomeNearest => {
-                let (other, _, metres) = match nearest(base) {
+                let (other, _, metres) = match nearest(base, false) {
                     Ok(found) => found,
                     Err(said) => return said.to_owned(),
                 };
+                if take_over(base, other) { format!("BECAME PED AT {metres:.0} M") } else { format!("NOT BECOME PED AT {metres:.0} M") }
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+/// The player becomes `other`: the two change places, the player staying
+/// where it stood as the other ped, the body it left standing where that
+/// was. Whether it did.
+///
+/// # Safety
+/// `base` is the checked title image, and this is one of its threads;
+/// `other` a live ped.
+unsafe fn take_over(base: usize, other: usize) -> bool {
+    unsafe {
                 let info = std::mem::transmute::<usize, unsafe extern "system" fn() -> usize>(base + PLAYER_INFO)();
                 if info == 0 {
-                    return "NO PLAYER INFO".to_owned();
+                    return false;
                 }
                 let was = *((base + PLAYER_PED) as *const usize);
                 let (here, there) = (position(was), position(other));
@@ -782,10 +935,7 @@ unsafe fn act(base: usize, choice: Choice) -> String {
                     put(base, other, [here[0], here[1], here[2] + 0.3], Some(heading_of(was)));
                     put(base, was, [there[0], there[1], there[2] + 0.3], None);
                 }
-                if became != 0 { format!("BECAME PED AT {metres:.0} M") } else { format!("NOT BECOME PED AT {metres:.0} M") }
-            }
-            _ => String::new(),
-        }
+                became != 0
     }
 }
 
@@ -1194,6 +1344,946 @@ struct Awaited {
     found: Option<(usize, Instant)>,
 }
 
+/// The engine's ped clone (RVA 0x5C4F370, a thunk to 0x1E703F0): (ped*,
+/// b, b, b, b, owner, &functor, &functor) -> the copy's handle, or -1. The
+/// copy is made some frames later. Owner 6 (what CLONE_PED's worker passes)
+/// ties the copy to the calling script and needs the script steps that the
+/// script machine's sweep crashed on (+0x558F1EA); called directly with 6,
+/// no ped turned up (run 15). Owner 33 with the third flag clear looks up no
+/// script at all: that is how XeMo's PS5 menu clones, (ped, 1, 0, 0, 0, 33)
+/// with functors {capture, `ret`, 8-byte copy, `ret`}.
+const PED_CLONE: usize = 0x5C4_F370;
+/// The clone's owner value that needs no script.
+const CLONE_OWNER: u8 = 33;
+/// A functor's do-nothing call (`ret`), as the title's own functors use.
+const FUNCTOR_NOP: usize = 0x4380;
+/// A functor's copy step: copies the 8-byte capture.
+const FUNCTOR_COPY: usize = 0x11_67B0;
+/// What the clone's functors capture: nothing that is read.
+static FUNCTOR_CAPTURE: [u64; 2] = [0; 2];
+
+/// Whose copy the engine's clone makes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cloned {
+    Me,
+    Nearest,
+}
+
+/// A copy asked for, made on a script's thread.
+static CLONE_ASKED: Mutex<Option<Cloned>> = Mutex::new(None);
+/// The last copy's handle (`u32::MAX`: none).
+static LAST_CLONE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// A copy asked for and not in the pool yet: its handle and since when.
+static CLONE_COMING: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+/// How long a copy may take to turn up.
+const CLONE_WAIT: Duration = Duration::from_secs(5);
+
+/// Asks the engine for the copy, on a script's thread. Says what happened.
+///
+/// # Safety
+/// `base` is the checked title image, and this is the menu's tick (no script current).
+#[cfg(windows)]
+unsafe fn clone_now(base: usize, of: Cloned) -> String {
+    unsafe {
+        let player = *((base + PLAYER_PED) as *const usize);
+        if player == 0 {
+            return "NO PLAYER YET".to_owned();
+        }
+        let (source, metres) = match of {
+            Cloned::Me => (player, 0.0),
+            Cloned::Nearest => match nearest(base, true) {
+                Ok((ped, _, metres)) => (ped, metres),
+                Err(said) => return said.to_owned(),
+            },
+        };
+        let functor = [
+            FUNCTOR_CAPTURE.as_ptr() as u64,
+            (base + FUNCTOR_NOP) as u64,
+            (base + FUNCTOR_COPY) as u64,
+            (base + FUNCTOR_NOP) as u64,
+        ];
+        type Clone = unsafe extern "system" fn(usize, u8, u8, u8, u8, u8, *const [u64; 4], *const [u64; 4]) -> u32;
+        let handle = with_script_lock(base, || {
+            std::mem::transmute::<usize, Clone>(base + PED_CLONE)(source, 1, 0, 0, 0, CLONE_OWNER, &functor, &functor)
+        });
+        tracing::info!(?of, metres, handle = format_args!("{handle:#x}"), "spawn: engine clone asked");
+        if handle == u32::MAX {
+            return "CLONE FAILED".to_owned();
+        }
+        LAST_CLONE.store(handle, Ordering::Relaxed);
+        *CLONE_COMING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((handle, Instant::now()));
+        match of {
+            Cloned::Me => "CLONING YOU".to_owned(),
+            Cloned::Nearest => format!("CLONING PED AT {metres:.0} M"),
+        }
+    }
+}
+
+/// The asked-for copy, once it is in the pool: put a step and a half in
+/// front of the player. Says what happened, once.
+///
+/// # Safety
+/// `base` is the checked title image, and this is the menu's tick (no script current).
+#[cfg(windows)]
+unsafe fn clone_came(base: usize) -> Option<String> {
+    unsafe {
+        let mut coming = CLONE_COMING.try_lock().ok()?;
+        let (handle, since) = (*coming)?;
+        let Some(clone) = made_ped(base, handle, None) else {
+            if since.elapsed() > CLONE_WAIT {
+                *coming = None;
+                tracing::info!(handle = format_args!("{handle:#x}"), "spawn: engine clone never turned up");
+                return Some("NO CLONE TURNED UP".to_owned());
+            }
+            return None;
+        };
+        *coming = None;
+        let player = *((base + PLAYER_PED) as *const usize);
+        let pop = (*((clone + POP_FLAGS) as *const u32) >> 19) & 7;
+        tracing::info!(
+            handle = format_args!("{handle:#x}"),
+            ms = since.elapsed().as_millis() as u64,
+            pop,
+            "spawn: engine clone turned up"
+        );
+        if player != 0 {
+            let here = position(player);
+            let forward = *((player + 0x50) as *const [f32; 3]);
+            put(base, clone, [here[0] + 1.5 * forward[0], here[1] + 1.5 * forward[1], here[2] + 0.3], Some(heading_of(player)));
+        }
+        Some(format!("CLONE MADE (KIND {pop})"))
+    }
+}
+
+/// The engine's ped maker (RVA 0xC4FF40): (&functor, &functor, &functor,
+/// descriptor*, u16 1, &functor) -> the new ped's handle, or -1. What
+/// CREATE_PED's worker (0x115B2F0) and the clone (0x1E703F0) both end in;
+/// those two first tie the ped to a script, this needs none. Empty
+/// functors are allowed. The method (a reset descriptor with population 5,
+/// owner 33, the model's value and a place, straight into the maker) is
+/// the one XeMo's Americas PS5 menu uses (its 0x2AF2290); our own code.
+const PED_MAKE: usize = 0xC4_FF40;
+/// Resets a ped descriptor (0x170 bytes, 16-aligned): identity matrix, no
+/// model (0x3FFFFF), default look.
+const DESCRIPTOR_RESET: usize = 0x87_F790;
+/// The archetype map look-up: (u64 model hash, &u32 value, 0) -> the
+/// model's archetype*, or 0. What REQUEST_MODEL's worker calls.
+const MODEL_LOOKUP: usize = 0xB_F810;
+/// No model value (its low 22 bits all set).
+const NO_MODEL: u32 = 0x3F_FFFF;
+/// An archetype's kind, in the low 3 bits of this byte.
+const ARCHETYPE_KIND: usize = 0x99;
+/// How long a model may take to load, and a made ped to turn up.
+const MAKE_WAIT: Duration = Duration::from_secs(10);
+/// How long a made ped is left before the player becomes it (run 33: a
+/// protagonist become 0.2 s after it was made crashed the title).
+const MAKE_SETTLE: Duration = Duration::from_secs(1);
+
+/// A ped descriptor's room, aligned as the reset's stores need.
+#[repr(C, align(16))]
+struct Descriptor([u8; 0x200]);
+
+/// Where making a ped of a model has got to.
+#[derive(Clone, Copy, Debug)]
+enum MakePhase {
+    Asked,
+    Loading,
+    /// Loaded: to be made on the menu's own thread.
+    Loaded,
+    /// Made: to be found by its model.
+    Coming,
+    /// Found and put in place: the ped, to be become once settled.
+    Settling(usize),
+}
+
+/// A ped of a model being made, step by step: its model loaded on script
+/// threads (the model natives need a script), the ped made and become on
+/// the menu's own thread (see [`world_step`]).
+struct Making {
+    hash: u64,
+    name: &'static str,
+    /// The player becomes it once made.
+    take: bool,
+    phase: MakePhase,
+    /// When this phase began.
+    since: Instant,
+    looked: Instant,
+    /// The peds of the model there were before it was made: the new one
+    /// is found by its model, as the Americas menu finds its (the maker's
+    /// answer is not a ped pool slot: run 50's climbed past 0x800 with
+    /// 600 slots).
+    before: Vec<usize>,
+    /// Where it is put once found, and facing which way (made peds are
+    /// not where the descriptor says: run 50's fell from high up).
+    spot: [f32; 3],
+    heading: f32,
+    /// Where to make it instead of before the player: (spot, heading).
+    place: Option<([f32; 3], f32)>,
+    /// The ped it replaces (a Mandy made again in another look), deleted
+    /// once the new one is there (and become, if the player was it).
+    replace: Option<usize>,
+}
+
+static MAKING: Mutex<Option<Making>> = Mutex::new(None);
+
+/// One step of making a ped of a model, ten times a second: load the
+/// model (`in_script`: on a script's thread), then (on the menu's own
+/// thread) make the ped, wait for it, and (if asked) become it. Says what
+/// happened when there is news.
+///
+/// # Safety
+/// `base` is the checked title image, and a title script is calling a
+/// native on this thread if `in_script`, else this is the menu's tick.
+#[cfg(windows)]
+unsafe fn make_step(base: usize, in_script: bool) -> Option<String> {
+    unsafe {
+        let mut making = MAKING.try_lock().ok()?;
+        let job = making.as_mut()?;
+        if in_script {
+            return None;
+        }
+        if job.looked.elapsed() < Duration::from_millis(100) {
+            return None;
+        }
+        job.looked = Instant::now();
+        let native = |handler: usize, hash: u64| model_native(base, handler, hash);
+        let next = |job: &mut Making, phase| {
+            job.phase = phase;
+            job.since = Instant::now();
+        };
+        let said = match job.phase {
+            MakePhase::Asked => {
+                native(REQUEST_MODEL, job.hash);
+                next(job, MakePhase::Loading);
+                return None;
+            }
+            MakePhase::Loading => {
+                if !native(HAS_MODEL_LOADED, job.hash) {
+                    if job.since.elapsed() < MAKE_WAIT {
+                        return None;
+                    }
+                    "THE MODEL DID NOT LOAD".to_owned()
+                } else {
+                    next(job, MakePhase::Loaded);
+                    return None;
+                }
+            }
+            MakePhase::Loaded => {
+                let player = *((base + PLAYER_PED) as *const usize);
+                match (player, ped_model_value(base, job.hash)) {
+                    (0, _) => "NO PLAYER YET".to_owned(),
+                    (_, Err(said)) => said,
+                    (_, Ok(value)) => {
+                        let here = position(player);
+                        let forward = *((player + 0x50) as *const [f32; 3]);
+                        (job.spot, job.heading) =
+                            job.place.unwrap_or(([here[0] + 1.5 * forward[0], here[1] + 1.5 * forward[1], here[2]], heading_of(player)));
+                        job.before = peds_of(base, job.hash);
+                        let look = if job.hash == model_hash(MANDY_MODEL) { chosen_look(base) } else { None };
+                        match make_at(base, value, None, job.spot, look) {
+                            Ok(handle) => {
+                                tracing::info!(name = job.name, handle = format_args!("{handle:#x}"), "spawn: ped made");
+                                next(job, MakePhase::Coming);
+                                return Some(format!("MAKING {}", job.name.to_uppercase()));
+                            }
+                            Err(said) => said,
+                        }
+                    }
+                }
+            }
+            MakePhase::Coming => match peds_of(base, job.hash)
+                .into_iter()
+                .filter(|ped| !job.before.contains(ped))
+                .min_by(|a, b| distance(position(*a), job.spot).total_cmp(&distance(position(*b), job.spot)))
+            {
+                Some(ped) => {
+                    let pop = (*((ped + POP_FLAGS) as *const u32) >> 19) & 7;
+                    let was = position(ped);
+                    put(base, ped, job.spot, Some(job.heading));
+                    tracing::info!(
+                        name = job.name,
+                        ms = job.since.elapsed().as_millis() as u64,
+                        pop,
+                        found_at = ?was,
+                        put_at = ?job.spot,
+                        "spawn: made ped turned up"
+                    );
+                    if !job.take {
+                        match job.replace {
+                            Some(old) => {
+                                if peds_of(base, job.hash).contains(&old) {
+                                    queue_destroy(base, old);
+                                }
+                                "OUTFIT ON".to_owned()
+                            }
+                            None => format!("{} SPAWNED (KIND {pop})", job.name.to_uppercase()),
+                        }
+                    } else {
+                        next(job, MakePhase::Settling(ped));
+                        return None;
+                    }
+                }
+                None if job.since.elapsed() < MAKE_WAIT => return None,
+                None => "THE NEW PED NEVER TURNED UP".to_owned(),
+            },
+            MakePhase::Settling(ped) => {
+                if job.since.elapsed() < MAKE_SETTLE {
+                    return None;
+                }
+                if !peds_of(base, job.hash).contains(&ped) {
+                    "THE NEW PED WENT AWAY".to_owned()
+                } else if take_over(base, ped) {
+                    match job.replace {
+                        // The body left behind, the old look.
+                        Some(old) if old != *((base + PLAYER_PED) as *const usize) => {
+                            queue_destroy(base, old);
+                            "OUTFIT ON".to_owned()
+                        }
+                        _ => format!("YOU ARE {}", job.name.to_uppercase()),
+                    }
+                } else {
+                    format!("NOT BECOME {}", job.name.to_uppercase())
+                }
+            }
+        };
+        tracing::info!(name = job.name, said, "spawn: making a ped ended");
+        *making = None;
+        Some(said)
+    }
+}
+
+/// Makes the Mandy `ped` (the player's or another) again in the chosen
+/// look where she stands; the old one is deleted once the new one is there
+/// (the player becomes the new one first). Says what happened.
+///
+/// # Safety
+/// `base` is the checked title image, `ped` a live Mandy, and this is the menu's tick.
+#[cfg(windows)]
+unsafe fn redress(base: usize, ped: usize) -> String {
+    unsafe {
+        let mut making = MAKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if making.is_some() {
+            return "STILL MAKING THE LAST ONE".to_owned();
+        }
+        let player = *((base + PLAYER_PED) as *const usize);
+        let take = ped == player;
+        let at = position(ped);
+        let heading = heading_of(ped);
+        let forward = *((ped + 0x50) as *const [f32; 3]);
+        // The player's new body a step ahead (they change places as it is become).
+        let spot = if take { [at[0] + 1.5 * forward[0], at[1] + 1.5 * forward[1], at[2]] } else { at };
+        *making = Some(Making {
+            hash: model_hash(MANDY_MODEL),
+            name: MANDY_MODEL,
+            take,
+            phase: MakePhase::Asked,
+            since: Instant::now(),
+            looked: Instant::now(),
+            before: Vec::new(),
+            spot,
+            heading,
+            place: Some((spot, heading)),
+            replace: Some(ped),
+        });
+        "PUTTING THE OUTFIT ON".to_owned()
+    }
+}
+
+/// A ped model's value for a ped descriptor (what the archetype map gives
+/// for its hash), or what to tell the user.
+///
+/// # Safety
+/// `base` is the checked title image, and this is one of its threads.
+#[cfg(windows)]
+unsafe fn ped_model_value(base: usize, hash: u64) -> Result<u32, String> {
+    unsafe {
+        let player = *((base + PLAYER_PED) as *const usize);
+        if player == 0 {
+            return Err("NO PLAYER YET".to_owned());
+        }
+        let mut value = NO_MODEL;
+        let lookup = std::mem::transmute::<usize, unsafe extern "system" fn(u64, *mut u32, u8) -> usize>(base + MODEL_LOOKUP);
+        let archetype = lookup(hash, &mut value, 0);
+        let mine = *((player + ENTITY_MODEL) as *const usize);
+        let kind = |model: usize| if model == 0 { u8::MAX } else { *((model + ARCHETYPE_KIND) as *const u8) & 7 };
+        tracing::info!(
+            hash = format_args!("{hash:016x}"),
+            value = format_args!("{value:#x}"),
+            archetype = format_args!("{archetype:#x}"),
+            kind = kind(archetype),
+            my_kind = kind(mine),
+            "spawn: model looked up"
+        );
+        if archetype == 0 || value & NO_MODEL == NO_MODEL {
+            return Err("NOT A MODEL OF THIS GAME".to_owned());
+        }
+        if kind(archetype) != kind(mine) {
+            return Err(format!("NOT A PED MODEL (KIND {})", kind(archetype)));
+        }
+        Ok(value)
+    }
+}
+
+/// The ped maker's shape: (&functor, &functor, &functor, descriptor*, u16 1, &functor) -> handle or -1.
+type Make = unsafe extern "system" fn(usize, usize, usize, usize, u16, usize) -> u32;
+
+/// Makes a ped of a loaded model's `value` at a world position, facing as
+/// the right, forward and up rows say (none: the reset's own facing). Its
+/// handle, or what to tell the user.
+///
+/// # Safety
+/// `base` is the checked title image, and this is the menu's tick (no script current).
+#[cfg(windows)]
+unsafe fn make_at(base: usize, value: u32, rows: Option<[[f32; 3]; 3]>, at: [f32; 3], look: Option<(u64, u32)>) -> Result<u32, String> {
+    unsafe {
+        let mut room = Descriptor([0; 0x200]);
+        let d = room.0.as_mut_ptr() as usize;
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize)>(base + DESCRIPTOR_RESET)(d);
+        *(d as *mut u16) = 5; // population type
+        *((d + 4) as *mut u32) = 0;
+        *((d + 8) as *mut u16) = u16::from(CLONE_OWNER); // owner, no script
+        *((d + 0xC) as *mut u32) = value;
+        if let Some(rows) = rows {
+            for (i, row) in rows.iter().enumerate() {
+                *((d + 0x10 + 0x10 * i) as *mut [f32; 4]) = [row[0], row[1], row[2], 0.0];
+            }
+        }
+        *((d + 0x40) as *mut [f32; 4]) = [at[0], at[1], at[2], 0.0];
+        if let Some((pair, flags)) = look {
+            ((d + 0x54) as *mut u64).write_unaligned(pair);
+            *((d + 0x5C) as *mut u32) = flags;
+        }
+        *((d + 0x60) as *mut u32) = 0x0101_0100;
+        *((d + 0x64) as *mut u8) = 0; // no script
+        *((d + 0x6D) as *mut u8) = 1;
+        let none = [0u64; 4];
+        let none = none.as_ptr() as usize;
+        let handle = with_script_lock(base, || std::mem::transmute::<usize, Make>(base + PED_MAKE)(none, none, none, d, 1, none));
+        if handle == u32::MAX { Err("THE GAME WOULD NOT MAKE IT".to_owned()) } else { Ok(handle) }
+    }
+}
+
+/// Mandy mode: the peds about are swapped for Mandys where they stand, and
+/// every ped that turns up later is swapped the same way. A Mandy is made
+/// where the ped stands, facing as it did (the Americas menu's way of
+/// making a ped, as MANDY uses), and the ped is queued on the engine's
+/// deferred-destroy ring (the PS5 menu's way of deleting one). Peds are
+/// not changed while the engine makes them: run 46 did that (a Mandy
+/// model in each descriptor) and crashed 1.5 s later in a heap sweep, for
+/// the population's own callback applies the look it chose for the old
+/// model (0x143B5F360: its captured model value and look) to the new ped.
+/// Left alone: story peds (script-owned, kind 2), the protagonists, Mandys,
+/// and peds at a vehicle's seat (a Mandy made inside a car is stuck in it).
+/// The population does not clear the Mandys made (they are made as the
+/// MANDY item makes one), so those left far behind are deleted.
+const MANDY_MODEL: &str = "cs_mandy";
+/// Queues an entity on the engine's deferred-destroy ring: (entity*, 0) ->
+/// whether it was queued. What the vehicle cheat deletes its last car with;
+/// XeMo's PS5 menu deletes nearby peds by the same ring.
+const QUEUE_DESTROY: usize = 0x9E_A7E0;
+/// Peds swapped per look (ten looks a second).
+const SWAPS_PER_LOOK: usize = 1;
+/// Mandys made by the mode at most at one time (run 50, with no limit
+/// working: 500 swaps in 50 s, each a new ped the population replaced,
+/// and long freezes).
+const MANDYS_AT_MOST: usize = 30;
+/// A Mandy the mode made farther than this from the player is deleted.
+const MANDY_FAR: f32 = 160.0;
+/// Only peds this near the player are swapped, the nearest first (run 51:
+/// in pool order the limit went on peds far off, rough-placed "dummy" peds
+/// among them, while those about the player stayed).
+const MANDY_NEAR: f32 = 80.0;
+
+/// Mandy mode is on.
+static MANDY_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where Mandy mode has got to, looked at on script threads.
+struct MandyState {
+    /// Since when it waits for the model.
+    since: Instant,
+    looked: Instant,
+    /// When her model was last asked for: it is asked for again each
+    /// second, so a script's ending does not let it go.
+    asked: Option<Instant>,
+    /// Her model's value, once loaded.
+    value: Option<u32>,
+    /// The handles of the peds queued for deletion (a queued ped stays in
+    /// the pool until the ring is emptied).
+    gone: Vec<u32>,
+    /// Mandys asked for and since when, not yet about (counted for the limit).
+    pending: Vec<Instant>,
+    swapped: u32,
+    /// Her model was loaded at the last look on a script thread.
+    loaded: bool,
+    /// The last swap look, on the menu's own thread.
+    swap_looked: Instant,
+}
+
+static MANDY: Mutex<Option<MandyState>> = Mutex::new(None);
+
+/// The streaming request both model natives end in: (u64 model hash, u8
+/// 0 ask for it / 1 say whether it is loaded) -> loaded. REQUEST_MODEL is
+/// (hash, 0); HAS_MODEL_LOADED is (hash, 1) and then notes the asking
+/// script in a table of its own. Called on the menu's tick (no script
+/// current), as the vehicle menu's REQUEST_MODEL always was: run 49
+/// crashed 3 s after MANDY was chosen, when the only thing done was the
+/// two natives called inside PLAYER_PED_ID on a script's thread (the heap
+/// crash of every menu run, +0x558F1EA / +0x558F29B).
+const MODEL_REQUEST: usize = 0x194_7800;
+
+/// What the model native `handler` (REQUEST_MODEL, HAS_MODEL_LOADED) would
+/// answer for the model `hash`, by their shared request, without a script.
+///
+/// # Safety
+/// `base` is the checked title image, and this is the menu's tick.
+#[cfg(windows)]
+unsafe fn model_native(base: usize, handler: usize, hash: u64) -> bool {
+    unsafe {
+        let check = u8::from(handler == HAS_MODEL_LOADED);
+        with_script_lock(base, || std::mem::transmute::<usize, unsafe extern "system" fn(u64, u8) -> u8>(base + MODEL_REQUEST)(hash, check)) != 0
+    }
+}
+
+/// Puts Mandy mode on or off. Says what happened.
+#[cfg(windows)]
+fn mandy_mode(on: bool) -> String {
+    if !SCRIPT.hooked.load(Ordering::Relaxed) {
+        return "NO SCRIPT HOOK".to_owned();
+    }
+    let mut state = MANDY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if on {
+        if MANDY_MODE.load(Ordering::Relaxed) {
+            return "MANDY MODE IS ON ALREADY".to_owned();
+        }
+        *state = Some(MandyState {
+            since: Instant::now(),
+            looked: Instant::now(),
+            asked: None,
+            value: None,
+            gone: Vec::new(),
+            pending: Vec::new(),
+            swapped: 0,
+            loaded: false,
+            swap_looked: Instant::now(),
+        });
+        MANDY_MODE.store(true, Ordering::Relaxed);
+        tracing::info!("spawn: mandy mode on");
+        "MANDY MODE: LOADING MANDY".to_owned()
+    } else {
+        MANDY_MODE.store(false, Ordering::Relaxed);
+        if let Some(state) = state.take() {
+            tracing::info!(swapped = state.swapped, "spawn: mandy mode off");
+        }
+        "MANDY MODE OFF".to_owned()
+    }
+}
+
+/// Queues an entity for deletion: whether the ring took it (no: it is on
+/// its way out already).
+///
+/// # Safety
+/// `base` is the checked title image, `entity` a live entity of its pools,
+/// and this is one of its threads.
+#[cfg(windows)]
+unsafe fn queue_destroy(base: usize, entity: usize) -> bool {
+    unsafe {
+        with_script_lock(base, || std::mem::transmute::<usize, unsafe extern "system" fn(usize, u32) -> u8>(base + QUEUE_DESTROY)(entity, 0)) != 0
+    }
+}
+
+/// Mandy mode's model look, ten times a second on the menu's tick: keep
+/// her model asked for and note whether it is loaded and its value. Says
+/// what happened when there is news.
+///
+/// # Safety
+/// `base` is the checked title image, and this is the menu's tick.
+#[cfg(windows)]
+unsafe fn mandy_load(base: usize) -> Option<String> {
+    if !MANDY_MODE.load(Ordering::Relaxed) {
+        return None;
+    }
+    unsafe {
+        let mut guard = MANDY.try_lock().ok()?;
+        let state = guard.as_mut()?;
+        if state.looked.elapsed() < Duration::from_millis(100) {
+            return None;
+        }
+        state.looked = Instant::now();
+        let hash = model_hash(MANDY_MODEL);
+        if state.asked.is_none_or(|asked| asked.elapsed() > Duration::from_secs(1)) {
+            model_native(base, REQUEST_MODEL, hash);
+            state.asked = Some(Instant::now());
+        }
+        state.loaded = model_native(base, HAS_MODEL_LOADED, hash);
+        if !state.loaded {
+            if state.value.is_none() && state.since.elapsed() > MAKE_WAIT {
+                // Asked again each second: said once in a while, and waited for.
+                state.since = Instant::now();
+                return Some("MANDY'S MODEL HAS NOT LOADED YET".to_owned());
+            }
+            return None;
+        }
+        if state.value.is_some() {
+            return None;
+        }
+        match ped_model_value(base, hash) {
+            Ok(value) => {
+                state.value = Some(value);
+                tracing::info!(value = format_args!("{value:#x}"), "spawn: mandy mode ready");
+                Some("MANDY MODE ON".to_owned())
+            }
+            Err(said) => {
+                MANDY_MODE.store(false, Ordering::Relaxed);
+                *guard = None;
+                Some(said)
+            }
+        }
+    }
+}
+
+/// Mandy mode's swap look, ten times a second on the menu's own thread
+/// (no script current: a ped made inside a script's native call is noted
+/// against that script; runs 12, 46 and 47 crashed in the same heap free
+/// after peds were made there): delete the Mandys left far behind and
+/// swap the next peds for Mandys.
+///
+/// # Safety
+/// `base` is the checked title image, and this is the menu's tick.
+#[cfg(windows)]
+unsafe fn mandy_swap(base: usize) {
+    if !MANDY_MODE.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let Ok(mut guard) = MANDY.try_lock() else { return };
+        let Some(state) = guard.as_mut() else { return };
+        let (Some(value), true) = (state.value, state.loaded) else { return };
+        if state.swap_looked.elapsed() < Duration::from_millis(100) {
+            return;
+        }
+        state.swap_looked = Instant::now();
+        let hash = model_hash(MANDY_MODEL);
+        let player = *((base + PLAYER_PED) as *const usize);
+        if player == 0 {
+            return;
+        }
+        let here = position(player);
+        state.gone.retain(|&handle| by_handle(base, handle).is_some());
+        // The Mandys about (made peds stand where asked: run 51); far ones deleted.
+        let mandys = peds_of(base, hash);
+        let mut alive = 0;
+        for &mandy in &mandys {
+            let handle = *((mandy + ENTITY_HANDLE) as *const u32);
+            if state.gone.contains(&handle) {
+                continue;
+            }
+            let at = position(mandy);
+            if distance(at, here) > MANDY_FAR {
+                if queue_destroy(base, mandy) {
+                    state.gone.push(handle);
+                }
+                continue;
+            }
+            alive += 1;
+        }
+        // Asked-for Mandys not counted yet: one a few seconds old is about by now.
+        state.pending.retain(|since| since.elapsed() < Duration::from_secs(2));
+        let vehicles = vehicle_spots(base, player);
+        let mut near: Vec<(usize, f32)> = peds(base)
+            .into_iter()
+            .map(|ped| (ped, distance(position(ped), here)))
+            .filter(|&(_, metres)| metres < MANDY_NEAR)
+            .collect();
+        near.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut done = 0;
+        for (ped, _) in near {
+            if done == SWAPS_PER_LOOK || alive + state.pending.len() >= MANDYS_AT_MOST {
+                break;
+            }
+            if ped == player {
+                continue;
+            }
+            let model = *((ped + ENTITY_MODEL) as *const usize);
+            if model == 0 {
+                continue;
+            }
+            let model = *((model + MODEL_HASH) as *const u64);
+            if model == hash || is_story(ped, model) {
+                continue;
+            }
+            let handle = *((ped + ENTITY_HANDLE) as *const u32);
+            if state.gone.contains(&handle) {
+                continue;
+            }
+            let at = position(ped);
+            if vehicles.iter().any(|car| (car[0] - at[0]).hypot(car[1] - at[1]) < 2.0 && (car[2] - at[2]).abs() < 2.0) {
+                continue;
+            }
+            done += 1;
+            state.gone.push(handle);
+            let rows = *((ped + 0x40) as *const [[f32; 4]; 3]);
+            let rows = rows.map(|row| [row[0], row[1], row[2]]);
+            // Deleted first: one already on its way out (the ring refuses
+            // it) is not replaced.
+            if !queue_destroy(base, ped) {
+                continue;
+            }
+            match make_at(base, value, Some(rows), [at[0], at[1], at[2] + 0.1], chosen_look(base)) {
+                Ok(_) => {
+                    state.pending.push(Instant::now());
+                    state.swapped += 1;
+                    if state.swapped <= 3 || state.swapped % 25 == 0 {
+                        tracing::info!(swapped = state.swapped, was = format_args!("{model:016x}"), alive, "spawn: mandy mode: ped swapped");
+                    }
+                }
+                Err(said) => tracing::info!(said, "spawn: mandy mode: no mandy made"),
+            }
+        }
+    }
+}
+
+/// The menu's own work on the world, on its tick (a title worker reading
+/// input, with no script current, as the vehicle cheat spawns from):
+/// clones, peds made from a model, Mandy mode's swaps. Says what happened
+/// when there is news.
+///
+/// # Safety
+/// `base` is the checked title image, and this is the menu's tick.
+#[cfg(windows)]
+unsafe fn world_step(base: usize) -> Option<String> {
+    unsafe {
+        let mut said = None;
+        if let Some(of) = CLONE_ASKED.try_lock().ok().and_then(|mut asked| asked.take()) {
+            said = Some(clone_now(base, of));
+        }
+        if let Some(news) = clone_came(base) {
+            said = Some(news);
+        }
+        if let Some(news) = make_step(base, false) {
+            said = Some(news);
+        }
+        if let Some(news) = mandy_load(base) {
+            said = Some(news);
+        }
+        mandy_swap(base);
+        said
+    }
+}
+
+/// Where the vehicles near the player stand (their pool is the one before
+/// the peds', as on PS5: vehicles 2, peds 3). None when the pools are not
+/// laid out so.
+///
+/// # Safety
+/// `base` is the checked title image.
+unsafe fn vehicle_spots(base: usize, player: usize) -> Vec<[f32; 3]> {
+    unsafe {
+        let kind = (*((player + ENTITY_HANDLE) as *const u32) >> 17 & 0x1F) as usize;
+        if kind != 3 {
+            return Vec::new();
+        }
+        let pool = *((base + POOLS + 2 * 8) as *const usize);
+        if pool == 0 {
+            return Vec::new();
+        }
+        let entities = *(pool as *const usize);
+        let size = *((pool + 8) as *const u32) as usize;
+        let slots = *((pool + 0xC) as *const u32) as usize;
+        let marks = *((pool + 0x28) as *const *const u32);
+        let mask = *((pool + 0x30) as *const u32);
+        if entities == 0 || marks.is_null() || slots > 1 << 16 || size < 0x80 {
+            return Vec::new();
+        }
+        (0..slots).filter(|&slot| !*marks.add(slot) & mask == 0).map(|slot| position(entities + slot * size)).collect()
+    }
+}
+
+/// Mandy's outfits: the looks her model lists, given to a Mandy as she is
+/// made, in the descriptor's look pair (+0x54 u64, +0x5C u32), as the
+/// title's own scripts make the protagonists with theirs (run 18). Putting
+/// a look on a Mandy already made (the title's look request, open, add,
+/// settle, apply) said yes at every step for all nine and changed nothing
+/// on screen (runs 53 and 54), so a Mandy already there is made again in
+/// the chosen look and the old one deleted. A model's looks: (u64 model
+/// hash) -> {+4 count u32, +8 records*}, 0x20-byte records, +0 pack, +4 look
+/// id (Mandy's list has 0x8241E9C0, the look ZiZc3's VI-Patch puts on her).
+const MODEL_LOOKS: usize = 0xFB_4C70;
+/// Makes a look pair from one of a model's looks: (out {u64, u32}*, model
+/// value, the record's +0). What the ped maker's own random pick (0x14075F310,
+/// reached from 0x140C50380 when a descriptor has no look) calls with the
+/// record it chose, then setting bit 1 of the pair's byte 9.
+const LOOK_PAIR: usize = 0x75_E940;
+
+/// The look chosen for the Mandys made from now on: pack << 32 | look id (0: any, the game's pick).
+static MANDY_LOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A model's looks as it lists them: (pack, look id).
+///
+/// # Safety
+/// `base` is the checked title image.
+#[cfg(windows)]
+unsafe fn model_looks(base: usize, model: u64) -> Vec<(u32, u32)> {
+    unsafe {
+        let list = std::mem::transmute::<usize, unsafe extern "system" fn(u64) -> usize>(base + MODEL_LOOKS)(model);
+        if list == 0 {
+            return Vec::new();
+        }
+        let count = *((list + 4) as *const u32) as usize;
+        let records = *((list + 8) as *const usize);
+        if records == 0 || count > 64 {
+            return Vec::new();
+        }
+        (0..count).map(|i| (*((records + i * 0x20) as *const u32), *((records + i * 0x20 + 4) as *const u32))).collect()
+    }
+}
+
+/// Mandy's looks as her model lists them: (pack, look id).
+///
+/// # Safety
+/// `base` is the checked title image.
+#[cfg(windows)]
+unsafe fn mandy_outfits(base: usize) -> Vec<(u32, u32)> {
+    unsafe { model_looks(base, model_hash(MANDY_MODEL)) }
+}
+
+/// The look pair for the chosen look, if one is chosen, made as the ped
+/// maker's own random pick makes one from the record it chose.
+///
+/// # Safety
+/// `base` is the checked title image.
+#[cfg(windows)]
+unsafe fn chosen_look(base: usize) -> Option<(u64, u32)> {
+    let chosen = MANDY_LOOK.load(Ordering::Relaxed);
+    if chosen == 0 {
+        return None;
+    }
+    let key = (chosen >> 32) as u32;
+    unsafe {
+        let mut value = NO_MODEL;
+        let lookup = std::mem::transmute::<usize, unsafe extern "system" fn(u64, *mut u32, u8) -> usize>(base + MODEL_LOOKUP);
+        if lookup(model_hash(MANDY_MODEL), &mut value, 0) == 0 || value & NO_MODEL == NO_MODEL {
+            return None;
+        }
+        #[repr(C, align(8))]
+        struct Pair(u64, u32);
+        let mut pair = Pair(0, 0);
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut Pair, u32, u32)>(base + LOOK_PAIR)(&mut pair, value, key);
+        pair.1 |= 0x200;
+        tracing::info!(key = format_args!("{key:08x}"), pair = format_args!("{:016x}/{:08x}", pair.0, pair.1), "spawn: a look pair made");
+        (pair.0 as u32 != 0).then_some((pair.0, pair.1))
+    }
+}
+
+/// The Mandy a chosen look goes on: the one the player is, or else the
+/// nearest within 30 m.
+///
+/// # Safety
+/// `base` is the checked title image.
+#[cfg(windows)]
+unsafe fn outfit_target(base: usize) -> Option<usize> {
+    unsafe {
+        let player = *((base + PLAYER_PED) as *const usize);
+        if player == 0 {
+            return None;
+        }
+        let hash = model_hash(MANDY_MODEL);
+        let mine = *((player + ENTITY_MODEL) as *const usize);
+        if mine != 0 && *((mine + MODEL_HASH) as *const u64) == hash {
+            return Some(player);
+        }
+        let here = position(player);
+        peds_of(base, hash)
+            .into_iter()
+            .map(|ped| (ped, distance(position(ped), here)))
+            .filter(|&(_, metres)| metres < 30.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(ped, _)| ped)
+    }
+}
+
+/// The live ped the ped maker's or the clone's answer names, if it is
+/// there and (given `model`) of that model. Their answer names the pool
+/// (bits 17 to 21) and slot (the low 17) but is not the value the entity
+/// keeps at +0x9C (run 48 and 50: `by_handle` never found a made Mandy,
+/// though she stood there), so the slot is read and the model checked.
+///
+/// # Safety
+/// `base` is the checked title image.
+unsafe fn made_ped(base: usize, handle: u32, model: Option<u64>) -> Option<usize> {
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    unsafe {
+        if handle == u32::MAX {
+            return None;
+        }
+        let pool = *((base + POOLS + (handle >> 17 & 0x1F) as usize * 8) as *const usize);
+        if pool == 0 {
+            return None;
+        }
+        let entities = *(pool as *const usize);
+        let size = *((pool + 8) as *const u32) as usize;
+        let slots = *((pool + 0xC) as *const u32) as usize;
+        let marks = *((pool + 0x28) as *const *const u32);
+        let mask = *((pool + 0x30) as *const u32);
+        let slot = (handle & 0x1FFFF) as usize;
+        if entities == 0 || marks.is_null() || slot >= slots || slots > 1 << 16 || size <= POP_FLAGS + 4 {
+            return None;
+        }
+        if !*marks.add(slot) & mask != 0 {
+            return None;
+        }
+        let entity = entities + slot * size;
+        let kept = *((entity + ENTITY_HANDLE) as *const u32);
+        let found = *((entity + ENTITY_MODEL) as *const usize);
+        if found == 0 {
+            return None;
+        }
+        let found = *((found + MODEL_HASH) as *const u64);
+        if model.is_some_and(|model| model != found) {
+            return None;
+        }
+        if kept != handle && !TOLD.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                answer = format_args!("{handle:#x}"),
+                kept = format_args!("{kept:#x}"),
+                mark = format_args!("{:#x}", *marks.add(slot)),
+                "spawn: a made ped's handle as the maker gave it and as the ped keeps it"
+            );
+        }
+        Some(entity)
+    }
+}
+
+/// The live entity a handle names (pool kind in bits 17 to 21, the slot in
+/// the low 17), if it still names that one.
+///
+/// # Safety
+/// `base` is the checked title image.
+unsafe fn by_handle(base: usize, handle: u32) -> Option<usize> {
+    unsafe {
+        if handle == u32::MAX {
+            return None;
+        }
+        let pool = *((base + POOLS + (handle >> 17 & 0x1F) as usize * 8) as *const usize);
+        if pool == 0 {
+            return None;
+        }
+        let entities = *(pool as *const usize);
+        let size = *((pool + 8) as *const u32) as usize;
+        let slots = *((pool + 0xC) as *const u32) as usize;
+        let marks = *((pool + 0x28) as *const *const u32);
+        let mask = *((pool + 0x30) as *const u32);
+        let slot = (handle & 0x1FFFF) as usize;
+        if entities == 0 || marks.is_null() || slot >= slots || slots > 1 << 16 || size <= ENTITY_HANDLE + 4 {
+            return None;
+        }
+        if !*marks.add(slot) & mask != 0 {
+            return None;
+        }
+        let entity = entities + slot * size;
+        (*((entity + ENTITY_HANDLE) as *const u32) == handle).then_some(entity)
+    }
+}
+
 /// The protagonist the title's next ped-making call makes instead of its own.
 static WANTED: Mutex<Option<u64>> = Mutex::new(None);
 
@@ -1253,7 +2343,7 @@ unsafe fn hook_scripts(base: usize) -> bool {
 /// # Safety
 /// `at` is code of the checked title image.
 #[cfg(windows)]
-unsafe fn patch(at: usize, bytes: &[u8], hook: usize) -> Option<usize> {
+pub(super) unsafe fn patch(at: usize, bytes: &[u8], hook: usize) -> Option<usize> {
     unsafe {
         let at = at as *mut u8;
         let n = bytes.len();
@@ -1339,8 +2429,38 @@ extern "system" fn watch_protagonist(call: *mut NativeCall) {
 extern "system" fn in_script(call: *mut NativeCall) {
     // SAFETY: the title's own call block; `original` is the handler's code.
     unsafe {
-        // (Not the registration's call with a negative count.)
-        if (*call).count >= 0 {
+        // Nearly free unless there is script work, and then only every 16th
+        // call (about ten a second): the handler is called some 200 times
+        // a second on the scripts' threads, and every menu run with the
+        // hook (12 to 48) crashed 2 to 4 minutes in, in the same heap free
+        // (+0x558F1EA / +0x558F29B), whatever the menu was asked to do; no
+        // run without the menu did. Taken to be our frame (0x230 bytes on
+        // each call) on script stacks with little room. (Not the
+        // registration's call with a negative count.)
+        if SCRIPT_WORK.load(Ordering::Relaxed)
+            && (*call).count >= 0
+            && SCRIPT_CALLS.fetch_add(1, Ordering::Relaxed) % 16 == 0
+        {
+            script_work();
+        }
+        std::mem::transmute::<usize, Native>(SCRIPT.original.load(Ordering::Relaxed))(call)
+    }
+}
+
+/// There may be work for a script's thread (a protagonist awaited): set
+/// where it is asked for, cleared by
+/// [`script_work`] once there is none.
+static SCRIPT_WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The hooked handler's calls while there is script work.
+static SCRIPT_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// The work for a script's thread, kept out of [`in_script`]'s own frame.
+#[cfg(windows)]
+#[inline(never)]
+fn script_work() {
+    // SAFETY: called by the hook on a script's thread inside a native call.
+    unsafe {
+        {
             let base = SCRIPT.base.load(Ordering::Relaxed);
             // A clone awaited: a look ten times a second, on a script's thread.
             if let Ok(mut awaited) = SCRIPT.awaited.try_lock() {
@@ -1356,7 +2476,27 @@ extern "system" fn in_script(call: *mut NativeCall) {
                 }
             }
         }
-        std::mem::transmute::<usize, Native>(SCRIPT.original.load(Ordering::Relaxed))(call)
+        let awaiting = SCRIPT.awaited.try_lock().map_or(true, |a| a.is_some());
+        if !awaiting {
+            SCRIPT_WORK.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The peds of a model about, not the player's.
+///
+/// # Safety
+/// `base` is the checked title image.
+unsafe fn peds_of(base: usize, hash: u64) -> Vec<usize> {
+    unsafe {
+        let player = *((base + PLAYER_PED) as *const usize);
+        peds(base)
+            .into_iter()
+            .filter(|&ped| {
+                let model = *((ped + ENTITY_MODEL) as *const usize);
+                ped != player && model != 0 && *((model + MODEL_HASH) as *const u64) == hash
+            })
+            .collect()
     }
 }
 
@@ -1477,12 +2617,12 @@ unsafe fn is_story(entity: usize, model: u64) -> bool {
     matches!(flags & POP_MASK, POP_SCRIPT | POP_KIND_2) || PROTAGONISTS.contains(&model)
 }
 
-/// The ped nearest the player's that is not a story ped: the ped, its
-/// model's hash, how far it is; else what to tell the user.
+/// The ped nearest the player's, not a story ped unless `any`: the ped,
+/// its model's hash, how far it is; else what to tell the user.
 ///
 /// # Safety
 /// `base` is the checked title image, and this is one of its threads.
-unsafe fn nearest(base: usize) -> Result<(usize, u64, f32), &'static str> {
+unsafe fn nearest(base: usize, any: bool) -> Result<(usize, u64, f32), &'static str> {
     const NONE: &str = "NO OTHER PED FOUND";
     unsafe {
         let player = *((base + PLAYER_PED) as *const usize);
@@ -1516,7 +2656,7 @@ unsafe fn nearest(base: usize) -> Result<(usize, u64, f32), &'static str> {
                 continue;
             }
             let hash = *((model + MODEL_HASH) as *const u64);
-            if is_story(entity, hash) {
+            if !any && is_story(entity, hash) {
                 story = true;
                 continue;
             }
@@ -1631,8 +2771,9 @@ mod tests {
         let categories = categories(&places);
         assert_eq!(categories, [("A".to_owned(), 0, 2), ("B".to_owned(), 2, 1), ("C".to_owned(), 3, 1)]);
         let items = vec![(7, "weapon_melee_bat".to_owned())];
-        let lists = Lists { models: &models, items: &items, places: &places, categories: &categories };
-        for screen in [Screen::Main, Screen::Player, Screen::Vehicles, Screen::Characters, Screen::Items, Screen::Teleport, Screen::Categories, Screen::Places(1), Screen::World, Screen::Credits] {
+        let outfits = [(0xEFE7_506B, 0x8241_E9C0), (0, 0xDE17_2CC1)];
+        let lists = Lists { models: &models, items: &items, places: &places, categories: &categories, outfits: &outfits };
+        for screen in [Screen::Main, Screen::Player, Screen::Vehicles, Screen::Characters, Screen::Items, Screen::Teleport, Screen::Categories, Screen::Places(1), Screen::World, Screen::Credits, Screen::MandyOutfits, Screen::Settings] {
             let items = count(screen, &lists);
             assert!(items > 0);
             for cursor in [0, items - 1] {
@@ -1649,18 +2790,30 @@ mod tests {
         assert_eq!(chosen, 2);
         assert_eq!(item(Screen::Main, 5, &lists).1, Choice::Open(Screen::Categories));
         assert_eq!((lines[0].as_str(), lines[1].as_str()), ("MANDYMENU", "XBOX MENU"));
-        assert_eq!(lines[LINES - 2], format!("DEL SELECT  INS BACK{:>12}", "1/8"));
+        assert_eq!(lines[LINES - 2], format!("DEL SELECT  INS BACK{:>12}", "1/9"));
         assert_eq!(lines[LINES - 1], "DEVELOPED BY TSUREMEN");
-        assert_eq!(MAIN.map(|(name, _)| name), ["PLAYER", "CHARACTERS", "VEHICLES", "ITEMS", "TELEPORT", "PLACES", "WORLD", "CREDITS"]);
+        assert_eq!(MAIN.map(|(name, _)| name), ["PLAYER", "CHARACTERS", "VEHICLES", "ITEMS", "TELEPORT", "PLACES", "WORLD", "SETTINGS", "CREDITS"]);
+        assert_eq!(item(Screen::Settings, 0, &lists), ("FIRST / THIRD PERSON".to_owned(), Choice::SwitchView));
+        assert_eq!(item(Screen::Settings, 2, &lists), ("WEATHER FIX OFF".to_owned(), Choice::WeatherFix(false)));
+        assert_eq!(item(Screen::Settings, 3, &lists).1, Choice::Nothing);
         assert_eq!(item(Screen::Credits, 1, &lists), ("DEVELOPED BY TSUREMEN".to_owned(), Choice::Nothing));
         assert_eq!(rendered(Screen::Credits, 0, &lists, "").0[1], "CREDITS");
         assert_eq!(PLAYER.map(|(name, _)| name), ["HEAL AND REPAIR", "GOD MODE ON", "GOD MODE OFF", "WANTED LEVEL UP", "WANTED LEVEL DOWN", "CLEAR WANTED LEVEL", "BECOME NEAREST PED"]);
         assert_eq!(item(Screen::Player, 5, &lists).1, Choice::Wanted(0));
-        assert_eq!(count(Screen::Characters, &lists), 2);
+        assert_eq!(count(Screen::Characters, &lists), 10);
         assert_eq!(title(Screen::Characters, &lists), "CHARACTERS");
         assert_eq!(item(Screen::Characters, 0, &lists), ("JASON".to_owned(), Choice::BecomeProtagonist(0xFBF1_DAE4_1545_B75D)));
         assert_eq!(item(Screen::Characters, 1, &lists), ("LUCIA".to_owned(), Choice::BecomeProtagonist(0x6B13_B6B4_3F95_9856)));
-        assert_eq!(item(Screen::Characters, 2, &lists).1, Choice::Nothing);
+        assert_eq!(item(Screen::Characters, 2, &lists).1, Choice::MakeModel("cs_mandy", true));
+        assert_eq!(item(Screen::Characters, 4, &lists), ("MANDY OUTFITS".to_owned(), Choice::Open(Screen::MandyOutfits)));
+        assert_eq!(item(Screen::Characters, 5, &lists), ("MANDY MODE ON".to_owned(), Choice::MandyMode(true)));
+        assert_eq!(item(Screen::Characters, 6, &lists).1, Choice::MandyMode(false));
+        assert_eq!(item(Screen::Characters, 7, &lists).1, Choice::Clone(Cloned::Nearest));
+        assert_eq!(item(Screen::Characters, 10, &lists).1, Choice::Nothing);
+        assert_eq!(item(Screen::MandyOutfits, 0, &lists), ("OUTFIT 1 (8241E9C0)".to_owned(), Choice::MandyOutfit(0)));
+        assert_eq!(item(Screen::MandyOutfits, 2, &lists), ("ANY OUTFIT".to_owned(), Choice::MandyOutfit(2)));
+        assert_eq!(item(Screen::MandyOutfits, 3, &lists).1, Choice::Nothing);
+        assert_eq!(title(Screen::MandyOutfits, &lists), "MANDY OUTFITS");
         assert_eq!(item(Screen::Items, 0, &lists), ("WEAPON_MELEE_BAT".to_owned(), Choice::Give(0)));
         assert_eq!(item(Screen::Categories, 1, &lists), ("B 1".to_owned(), Choice::Open(Screen::Places(1))));
         assert_eq!(item(Screen::Places(1), 0, &lists).1, Choice::Go(Goal::Spot([7.0, 8.0, 9.5])));
@@ -1707,5 +2860,8 @@ mod tests {
         // The title's own cheat handlers load these two constants.
         assert_eq!(model_hash("jetmax"), 0x71C4_65A1_4056_5342);
         assert_eq!(model_hash("Annihilator"), 0x1D27_91CE_E56C_976B);
+        // The protagonists' models, as the title's scripts pass them.
+        assert_eq!(model_hash("player_story000_01"), PROTAGONISTS[0]);
+        assert_eq!(model_hash("player_story000_00"), PROTAGONISTS[1]);
     }
 }
