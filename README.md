@@ -22,8 +22,14 @@ publisher.
    (`target\release\D3D12`; without it the game crashes at start on Windows 10).
 4. Double-click **`Start-MandyMenu.cmd`** to play, and press **F5** in game.
 
+**Console profile:** the game runs as an Xbox Series X by default. Series S
+(lower resolution, smaller textures) is lighter on PCs with less graphics
+memory. Setup asks which one; to switch later, run
+`Start-MandyMenu.cmd -Console series-s` (or `series-x`) once from a command
+prompt in the MandyMenu folder. The choice is remembered.
+
 Run `Setup-MandyMenu.cmd` again after downloading a newer MandyMenu, or to pick
-another copy of the game. Your lists and the menu's `settings.txt` go in
+another copy of the game or profile. Your lists and the menu's `settings.txt` go in
 `Documents\MandyMenu`. If the game crashes, try `Start-MandyMenu.cmd -Safe`
 from a command prompt. Still stuck? Ask in the Discord above.
 

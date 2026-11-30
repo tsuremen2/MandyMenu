@@ -75,6 +75,19 @@ if ($Game.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
 Set-Content -LiteralPath $gameFile -Value $Game -Encoding UTF8
 Write-Host "Saved: $Game"
 
+# The console profile the game sees (Start-MandyMenu.cmd -Console changes it too).
+$consoleFile = Join-Path $data 'console.txt'
+$console = if (Test-Path $consoleFile) { (Get-Content -LiteralPath $consoleFile -TotalCount 1).Trim() } else { 'series-x' }
+if ($console -notin 'series-x', 'series-s') { $console = 'series-x' }
+Write-Host ''
+Write-Host "Console profile: $console"
+Write-Host '  series-x  the full picture (the default)'
+Write-Host '  series-s  lower resolution and smaller textures, for less graphics memory'
+$answer = Read-Host 'Press Enter to keep it, or type X or S'
+if ($answer -match '^\s*x') { $console = 'series-x' } elseif ($answer -match '^\s*s') { $console = 'series-s' }
+Set-Content -LiteralPath $consoleFile -Value $console -Encoding UTF8
+Write-Host "Saved: $console"
+
 Write-Step '3/4  Building MandyMenu'
 if ($NoBuild) {
     Write-Host 'Skipped (-NoBuild).'
