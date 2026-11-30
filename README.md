@@ -9,6 +9,24 @@ VIctory compatibility layer. Developed by Tsuremen.
 of the game. Not affiliated with or endorsed by the game's developer or
 publisher.
 
+## Quick start (batch files)
+
+1. Install [Rust](https://rustup.rs) (default options) and
+   [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/)
+   with **Desktop development with C++**.
+2. Download MandyMenu (**Code > Download ZIP**, then extract it) somewhere
+   outside your game folder.
+3. Double-click **`Setup-MandyMenu.cmd`**. It checks the tools, asks you to
+   pick your game's `game_scarlett_master.exe`, builds the menu (10-30 minutes
+   the first time) and adds Microsoft's Direct3D 12 Agility SDK beside it
+   (`target\release\D3D12`; without it the game crashes at start on Windows 10).
+4. Double-click **`Start-MandyMenu.cmd`** to play, and press **F5** in game.
+
+Run `Setup-MandyMenu.cmd` again after downloading a newer MandyMenu, or to pick
+another copy of the game. Your lists and the menu's `settings.txt` go in
+`Documents\MandyMenu`. If the game crashes, try `Start-MandyMenu.cmd -Safe`
+from a command prompt. Still stuck? Ask in the Discord above.
+
 ## What it has
 
 - **Player**: heal and repair, god mode on / off, wanted level up / down / clear,
@@ -50,13 +68,17 @@ publisher.
 cargo build --locked --release -p victory --features menu
 ```
 
+`Setup-MandyMenu.cmd` runs this for you. By hand, also put the
+[Agility SDK 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2)
+DLLs (`build\native\bin\x64`) in `target\release\D3D12`.
 The `menu` feature draws the menu box without the emulator's diagnostics.
 The menu is `crates/victory-hle/src/modules/spawn.rs`; its box is
 `crates/victory-gpu/src/host/panel.rs`.
 
 ## Run
 
-Set `VICTORY_SPAWN=1` when starting the game, for example:
+`Start-MandyMenu.cmd` does this for you. By hand, set `VICTORY_SPAWN=1` when
+starting the game, for example:
 
 ```powershell
 scripts\play.ps1 -Exe <path to game_scarlett_master.exe> -Build release -More @{ VICTORY_SPAWN = '1'; VICTORY_SPAWN_DATA = '<your data folder>' }
