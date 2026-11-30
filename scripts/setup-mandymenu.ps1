@@ -75,18 +75,6 @@ if ($Game.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
 Set-Content -LiteralPath $gameFile -Value $Game -Encoding UTF8
 Write-Host "Saved: $Game"
 
-# The console profile the game sees (Start-MandyMenu.cmd -Console changes it too).
-$consoleFile = Join-Path $data 'console.txt'
-$console = if (Test-Path $consoleFile) { (Get-Content -LiteralPath $consoleFile -TotalCount 1).Trim() } else { 'series-x' }
-if ($console -notin 'series-x', 'series-s') { $console = 'series-x' }
-Write-Host ''
-Write-Host "Console profile: $console"
-Write-Host '  series-x  the full picture (the default)'
-Write-Host '  series-s  lower resolution and smaller textures, for less graphics memory'
-$answer = Read-Host 'Press Enter to keep it, or type X or S'
-if ($answer -match '^\s*x') { $console = 'series-x' } elseif ($answer -match '^\s*s') { $console = 'series-s' }
-Set-Content -LiteralPath $consoleFile -Value $console -Encoding UTF8
-Write-Host "Saved: $console"
 
 Write-Step '3/4  Building MandyMenu'
 if ($NoBuild) {
@@ -131,5 +119,9 @@ if (Test-Path (Join-Path $d3d 'D3D12Core.dll')) {
 
 Write-Host ''
 Write-Host 'Setup done.' -ForegroundColor Green
+$answer = Read-Host 'Type O to set the console profile (Series X / S) and other options now, or press Enter to finish'
+if ($answer -match '^\s*o') { & (Join-Path $PSScriptRoot 'options-mandymenu.ps1') }
+Write-Host ''
 Write-Host 'Start the game with Start-MandyMenu.cmd and press F5 in game to open the menu.'
+Write-Host 'Options-MandyMenu.cmd changes the console profile, DLSS, ray tracing and safe mode.'
 Write-Host "Your lists (vehicles.txt, locations.txt, items.txt) and the menu's settings.txt go in $data."

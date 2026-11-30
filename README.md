@@ -22,16 +22,22 @@ publisher.
    (`target\release\D3D12`; without it the game crashes at start on Windows 10).
 4. Double-click **`Start-MandyMenu.cmd`** to play, and press **F5** in game.
 
-**Console profile:** the game runs as an Xbox Series X by default. Series S
-(lower resolution, smaller textures) is lighter on PCs with less graphics
-memory. Setup asks which one; to switch later, run
-`Start-MandyMenu.cmd -Console series-s` (or `series-x`) once from a command
-prompt in the MandyMenu folder. The choice is remembered.
+**Options:** double-click **`Options-MandyMenu.cmd`** to choose how the game
+starts. Type an option's number to change it and press Enter to save:
+
+| Option | Choices |
+|---|---|
+| Console profile | `series-x` (default) or `series-s`: lower resolution and smaller textures, lighter on PCs that struggle |
+| DLSS | `auto`, `off`, `quality`, `balanced`, `performance`, `ultraperformance`: NVIDIA cards with the Streamline runtime ([docs/dlss.md](docs/dlss.md)) |
+| Ray tracing | `off` or `on`: lit interiors, about a third slower |
+| Safe mode | `off` or `on`: plainer emulator settings, slower; try it when the game crashes |
+
+They are kept in `Documents\MandyMenu\launch.txt`, which you can also edit.
 
 Run `Setup-MandyMenu.cmd` again after downloading a newer MandyMenu, or to pick
-another copy of the game or profile. Your lists and the menu's `settings.txt` go in
-`Documents\MandyMenu`. If the game crashes, try `Start-MandyMenu.cmd -Safe`
-from a command prompt. Still stuck? Ask in the Discord above.
+another copy of the game. Your lists and the menu's `settings.txt` go in
+`Documents\MandyMenu`. If the game runs badly, try the Series S profile; if it
+crashes, safe mode. Still stuck? Ask in the Discord above.
 
 ## What it has
 
